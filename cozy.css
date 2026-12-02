@@ -25,9 +25,10 @@
   --card-edge: 0 10px 30px rgba(0, 0, 0, .25);
   --tray: radial-gradient(80% 120% at 50% 100%, rgba(255, 200, 120, .12), rgba(0, 0, 0, .28));
   --tray-in: inset 0 2px 8px rgba(0, 0, 0, .4);
-  --bar: linear-gradient(rgba(20, 12, 44, .82), rgba(20, 12, 44, .97));
+  --bar: #140c2c;
   --sheet: #2a1d5a; --toast: rgba(12, 8, 30, .95); --toast-ink: #fff6ea;
   --page:
+    url(art/sky-evening.webp) center top / cover no-repeat,
     radial-gradient(1.5px 1.5px at 40px 60px, #fff 50%, transparent 51%), radial-gradient(1px 1px at 120px 30px, #fff 50%, transparent 51%),
     radial-gradient(1.5px 1.5px at 300px 80px, #fff 50%, transparent 51%), radial-gradient(1px 1px at 350px 140px, #fff 50%, transparent 51%),
     radial-gradient(1px 1px at 210px 110px, #fff 50%, transparent 51%), radial-gradient(1.5px 1.5px at 80px 170px, #ffe9b0 50%, transparent 51%),
@@ -44,9 +45,10 @@
   --card-edge: 0 3px 0 #b39ae6, 0 12px 26px rgba(70, 40, 140, .24);
   --tray: radial-gradient(80% 120% at 50% 100%, rgba(255, 200, 150, .25), rgba(90, 60, 160, .14));
   --tray-in: inset 0 2px 6px rgba(70, 40, 140, .22);
-  --bar: rgba(255, 255, 255, .93);
+  --bar: #ffffff;
   --sheet: #f6f0ff; --toast: #26144a; --toast-ink: #fff6ea;
   --page:
+    url(art/sky-day.webp) center top / cover no-repeat,
     radial-gradient(1.5px 1.5px at 50px 70px, #fff 50%, transparent 51%), radial-gradient(1.5px 1.5px at 320px 60px, #fff 50%, transparent 51%),
     radial-gradient(1px 1px at 210px 120px, #fff 50%, transparent 51%),
     radial-gradient(60% 30% at 80% 100%, rgba(255, 170, 200, .45), transparent),
@@ -255,23 +257,26 @@
 /* The plain "Resets …" line is said once above the list, not on every card. */
 :root[data-look="cozy"] .row-status.reset-note { display: none; }
 :root[data-look="cozy"] .beads { padding: 6px 8px; }
-:root[data-look="cozy"] .bead { width: 24px; height: 24px; }
+:root[data-look="cozy"] .bead { width: 27px; height: 27px; }
 
 /* ---------- Focus order: rows come first. The to-do box and open to-dos stay on top (they
    are short); Coming up and the Done list follow the rows. Same in every look. ---------- */
 #focus:not([hidden]) { display: flex; flex-direction: column; }
 #focus > .todos { display: contents; }
 #focus > * { order: 5; }
-#focus .todo-add, #focus #todo-error, #focus #todo-moved, #focus #todos-title, #focus #todo-list { order: 1; }
+#focus .todo-add, #focus #todo-error, #focus #todo-moved { order: 1; }
+/* Rows come before the to-do list; the add box stays on top. */
+#focus #todos-title { order: 6; margin-top: 10px; }
+#focus #todo-list { order: 6; }
 #focus #routine-panel { order: 2; }
 #focus #f-bar, #focus #f-controls, #focus #reset-caption { order: 3; }
 #focus #focus-list { order: 4; }
 #focus #done-today { order: 5; }
-#focus #quick { order: 6; }
-#focus #routines-bar { order: 7; }
-#focus #three { order: 8; }
-#focus #coming { order: 9; }
-#focus #done-box { order: 10; }
+#focus #coming { order: 7; }
+#focus #done-box { order: 8; }
+#focus #quick { order: 9; }
+#focus #routines-bar { order: 10; }
+#focus #three { order: 11; }
 .reset-caption { margin: 0 2px 8px; }
 :root[data-look="cozy"] .beads { flex-wrap: nowrap; overflow: hidden; }
 :root[data-look="cozy"] .row-card:not([data-few]) > .beads { flex-wrap: wrap; }
@@ -285,3 +290,54 @@
 :root[data-look="cozy"] .undo-bar.mini #undo { background: var(--toast); color: #ffcf6b; border: 1px solid var(--line); box-shadow: 0 6px 20px rgba(0, 0, 0, .4); }
 
 .tabs .tab, .btn, .chip, .link-btn { -webkit-tap-highlight-color: transparent; }
+
+/* ---------- the jar room (Review): room art, a shelf, the jar with drawn gems inside ---------- */
+.room { position: relative; aspect-ratio: 720 / 528; border-radius: 18px; overflow: hidden; margin: 4px 0 10px;
+  background: #3a2466 url(art/room-evening.webp) center / cover no-repeat; }
+:root[data-mode="light"] .room { background-color: #d8c6f3; background-image: url(art/room-day.webp); }
+.room-shelf { position: absolute; left: 0; right: 0; bottom: 0; aspect-ratio: 720 / 90; background: url(art/shelf.webp) center bottom / 100% auto no-repeat; }
+.jar-art { position: absolute; left: 50%; bottom: 8.5%; width: 40%; aspect-ratio: 300 / 360; transform: translateX(-50%); }
+.jar-layer { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+.jar-gems { position: absolute; left: 13%; right: 13%; top: 30%; bottom: 7%; }
+.jgem { position: absolute; width: 14%; aspect-ratio: 1; --l: #ffd0e6; --m: #e64f9a; --d: #7d1a4c;
+  clip-path: polygon(29.3% 0, 70.7% 0, 100% 29.3%, 100% 70.7%, 70.7% 100%, 29.3% 100%, 0 70.7%, 0 29.3%);
+  background:
+    radial-gradient(circle at 31% 27%, #fff 0 7%, transparent 10%),
+    radial-gradient(circle at 44% 42%, #fff 0, var(--l) 14%, var(--m) 30%, transparent 31%),
+    conic-gradient(from -22.5deg, var(--l) 0 45deg, var(--m) 45deg 90deg, var(--d) 90deg 225deg, var(--m) 225deg 270deg, var(--l) 270deg 360deg); }
+.jgem[data-c="violet"] { --l: #e0d0ff; --m: #7c52e6; --d: #3a1a8a; }
+.jgem[data-c="teal"] { --l: #b4f3e8; --m: #17a596; --d: #0a544c; }
+.jgem[data-c="amber"] { --l: #ffe4a6; --m: #f2a51f; --d: #87500a; }
+.jgem[data-c="blue"] { --l: #c2e1ff; --m: #3b8bea; --d: #153f78; }
+.jgem[data-c="green"] { --l: #cdf5b9; --m: #4db63d; --d: #1f5e19; }
+.room-jars { position: absolute; left: 3%; right: 3%; bottom: 9.5%; display: flex; justify-content: space-between; align-items: flex-end; margin: 0; pointer-events: none; }
+.room-side { display: flex; gap: 2%; width: 27%; align-items: flex-end; }
+.room-right { justify-content: flex-end; }
+.jar-small { width: 31%; height: auto; display: block; }
+
+/* ---------- lanterns: one per week ---------- */
+.lanterns { display: flex; gap: 4px; justify-content: space-between; margin: 6px 0 8px; }
+.lantern { margin: 0; flex: 1 1 0; min-width: 0; text-align: center; }
+.lantern img { width: 100%; max-width: 52px; height: auto; display: block; margin: 0 auto; }
+.lantern figcaption { font-size: .78rem; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: clip; }
+.lantern[data-kind="lit"] img { filter: drop-shadow(0 0 10px rgba(255, 200, 100, .7)); }
+
+/* ---------- badges with their medallions ---------- */
+.badge-art { width: 72px; height: 72px; display: block; margin: 0 auto 4px; }
+.badge.locked .badge-art { opacity: .75; }
+
+/* ---------- bead pictures ---------- */
+.picture-canvas { display: block; width: 100%; max-width: 288px; height: auto; margin: 6px auto 8px; border-radius: 14px; padding: 6px; background: var(--tray, var(--bead-empty)); box-sizing: border-box; image-rendering: auto; }
+.picture-gallery { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.picture-thumb { width: 56px; height: 56px; border-radius: 8px; }
+
+/* ---------- compact to-dos: the Done button and title on one line, small pills under it ---------- */
+:root[data-look="cozy"] .todo-card { padding: 6px 8px; margin: 0 0 6px; }
+:root[data-look="cozy"] .todo-card [data-action="done"] { min-height: 48px; padding: 6px 14px; border-radius: 14px; }
+:root[data-look="cozy"] .todo-links { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; margin: 2px 0 0; }
+:root[data-look="cozy"] .todo-links .link-btn { text-decoration: none; min-height: 48px; padding: 0 12px; border-radius: 24px; font-size: .9rem; font-weight: 700;
+  color: var(--ink); background: var(--panel); border: 1px solid var(--line); display: inline-flex; align-items: center; }
+/* The small Add button in the heading. */
+:root[data-look="cozy"] #add-row { min-height: 48px; padding: 6px 14px; font-size: .95rem; box-shadow: none; }
+/* Brighter gems in the rows. */
+:root[data-look="cozy"][data-mode="dark"] .row-card .beads { box-shadow: var(--tray-in), 0 0 14px rgba(255, 190, 230, .10); }

@@ -22,10 +22,11 @@ import { STARTERS, FIRST_STARTER } from './templates.js';
 import { makeBackup, readBackup, backupFileName } from './backup.js';
 import { mostUsed, setsToday, bestDay, chartSeries, routineProgress, MAX_NOTE } from './extras.js';
 import {
-  FUN_FEATURES, funOn, computeRewards, weeksOnTrack, suggestThree, activeStyle, BEAD_STYLES, JAR_SIZE, stampFunOff,
+  FUN_FEATURES, funOn, computeRewards, weeksOnTrack, suggestThree, activeStyle, BEAD_STYLES, JAR_SIZE, stampFunOff, pictureProgress,
 } from './rewards.js';
+import { PICTURES, PICTURE_PALETTE, PICTURE_SIZE } from './pictures.js';
 
-export const APP_VERSION = 'm4.0-2026-12-02.1';
+export const APP_VERSION = 'm4.0-2026-12-02.2';
 
 const $ = id => document.getElementById(id);
 let store;
@@ -145,7 +146,11 @@ function render() {
   const hasRows = state.rows.length > 0;
   const showSetup = !hasRows && !state.kv.setupDone;
   $('setup').hidden = !showSetup;
-  $('add-row').hidden = showSetup;
+  // In the compact look Add is a small secondary button, and Review has none: the log buttons are the loud ones.
+  $('add-row').hidden = showSetup || (isCozy() && ui.view === 'review');
+  $('add-row').textContent = isCozy() ? '+ Add' : 'Add row';
+  $('add-row').setAttribute('aria-label', 'Add row');
+  $('add-row').classList.toggle('btn-light', isCozy());
   $('tabs').hidden = showSetup;
   if (showSetup && !$('setup-form').childElementCount) renderSetup();
   for (const v of ['focus', 'board', 'review']) $('tab-' + v).setAttribute('aria-pressed', String(ui.view === v));
@@ -232,7 +237,8 @@ function renderFocus() {
     const s = list.find(x => x.rule.period === p && x.status === 'ready' && /^Resets /.test(x.note || ''));
     return s ? `${words[p]}: ${s.note.charAt(0).toLowerCase()}${s.note.slice(1)}` : null;
   }).filter(Boolean) : [];
-  $('reset-caption').hidden = !resets.length;
+  // The reset times sit with the filters, not on the main screen.
+  $('reset-caption').hidden = !resets.length || !ui.filtersOpen;
   $('reset-caption').textContent = resets.join(' · ');
   renderDoneToday(lingering);
 }
@@ -1161,6 +1167,97 @@ function jarSvg(count, size = 1) {
   return svg;
 }
 
+// ---------- the jar room, lanterns and bead pictures (art from src/art, gems drawn in code) ----------
+const GEM_SET = ['rose', 'violet', 'teal', 'amber', 'blue', 'green'];
+const JAR_PER_ROW = 7;
+
+/** The big jar: back glass, one drawn gem per bead piled up from the bottom, then the front glass. */
+function jarArt(count) {
+  const gems = h('div', { class: 'jar-gems', 'data-fill': String(count) });
+  for (let i = 0; i < count; i++) {
+    const r = Math.floor(i / JAR_PER_ROW), c = i % JAR_PER_ROW;
+    // Every other row sits half a gem to the side and each gem is nudged a little, so the pile looks poured in.
+    const jx = (((i * 37) % 11) - 5) * 0.35, jy = (((i * 53) % 7) - 3) * 0.3;
+    const g = h('span', { class: 'jgem', 'data-c': GEM_SET[(i * 7 + r) % GEM_SET.length] });
+    g.style.left = `${(c + (r % 2 ? 0.5 : 0)) * (100 / (JAR_PER_ROW + 0.5)) + jx}%`;
+    g.style.bottom = `${r * 11.2 + jy}%`;
+    gems.append(g);
+  }
+  return h('div', { class: 'jar-art', role: 'img', 'aria-label': `${count} of ${JAR_SIZE} in this jar` },
+    h('img', { class: 'jar-layer', src: 'art/jar-back.webp', alt: '', width: '300', height: '360' }), gems,
+    h('img', { class: 'jar-layer', src: 'art/jar-front.webp', alt: '', width: '300', height: '360' }));
+}
+
+/** The room: the jar on its shelf, with up to six finished jars beside it. */
+function jarRoom(full) {
+  const small = i => h('img', { class: 'jar-small', src: `art/jar-small-${GEM_SET[i % GEM_SET.length]}.webp`, alt: '', width: '90', height: '120', 'data-jar': String(i + 1) });
+  const shown = Math.min(full.jars, 6);
+  const left = [], right = [];
+  for (let i = 0; i < shown; i++) (i % 2 ? right : left).push(small(i));
+  return h('div', { class: 'room', id: 'room' },
+    h('div', { class: 'room-shelf', 'aria-hidden': 'true' }),
+    full.jars ? h('div', { class: 'shelf room-jars', id: 'shelf', role: 'img', 'aria-label': `${full.jars} full ${full.jars === 1 ? 'jar' : 'jars'} on the shelf` },
+      h('div', { class: 'room-side' }, left), h('div', { class: 'room-side room-right' }, right)) : null,
+    jarArt(full.inJar));
+}
+
+/** One lantern per week: lit when the week was on track, a moon for a rest week, plain otherwise. Never a sad one. */
+function lanternRow(weeks) {
+  const tw = weeks.thisWeek;
+  const list = [...weeks.weeks.slice(-6).map(w => ({ ...w, now: false })), ...(tw ? [{ ...tw, now: true }] : [])];
+  if (!list.length) return null;
+  return h('div', { class: 'lanterns', id: 'lanterns' }, list.map(w => {
+    const kind = w.onTrack || (w.now && w.n > 0 && w.hits * 2 > w.n) ? 'lit' : (w.rest && !w.now) ? 'rest' : 'unlit';
+    const when = w.now ? 'This week' : `Week of ${dateLabel(w.week, state.zone).replace(/^\w+, /, '')}`;
+    const said = kind === 'lit' ? 'on track' : kind === 'rest' ? 'a rest week' : w.now ? 'still open' : 'a quiet week';
+    return h('figure', { class: 'lantern', 'data-kind': kind, 'data-week': w.week },
+      h('img', { src: `art/lantern-${kind}.webp`, alt: `${when}: ${said}`, width: '80', height: '104' }),
+      h('figcaption', { text: w.now ? 'Now' : dateLabel(w.week, state.zone).replace(/^\w+, /, '') }));
+  }));
+}
+
+/** A bead picture drawn on a canvas: placed beads in colour (from the bottom row up), the rest as faint sockets. */
+function pictureCanvas(pic, filled, cell) {
+  const n = PICTURE_SIZE, c = document.createElement('canvas');
+  c.width = n * cell; c.height = n * cell;
+  const g = c.getContext('2d');
+  const dark = document.documentElement.dataset.mode !== 'light';
+  for (let i = 0; i < n * n; i++) {
+    const row = n - 1 - Math.floor(i / n), col = i % n;
+    const x = col * cell, y = row * cell, pad = Math.max(0.5, cell * 0.08), r = Math.max(1, cell * 0.28);
+    g.beginPath();
+    if (g.roundRect) g.roundRect(x + pad, y + pad, cell - 2 * pad, cell - 2 * pad, r); else g.rect(x + pad, y + pad, cell - 2 * pad, cell - 2 * pad);
+    if (i < filled) {
+      g.fillStyle = PICTURE_PALETTE[parseInt(pic.cells[row * n + col], 36)];
+      g.fill();
+      if (cell >= 8) { g.fillStyle = 'rgba(255,255,255,.38)'; g.beginPath(); g.arc(x + cell * 0.36, y + cell * 0.34, cell * 0.11, 0, Math.PI * 2); g.fill(); }
+    } else { g.fillStyle = dark ? 'rgba(255,255,255,.08)' : 'rgba(60,30,120,.09)'; g.fill(); }
+  }
+  return c;
+}
+
+function pictureBlock(full) {
+  const p = pictureProgress(full.beads, PICTURES.length, PICTURE_SIZE * PICTURE_SIZE);
+  const pic = PICTURES[p.index];
+  const total = PICTURE_SIZE * PICTURE_SIZE;
+  const big = pictureCanvas(pic, p.filled, 18);
+  big.className = 'picture-canvas'; big.setAttribute('role', 'img');
+  big.setAttribute('aria-label', `Bead picture, ${pic.name}: ${p.filled} of ${total} beads placed`);
+  const done = [];
+  for (let k = Math.max(0, p.finished - 12); k < p.finished; k++) {
+    const d = PICTURES[k % PICTURES.length];
+    const t = pictureCanvas(d, total, 4);
+    t.className = 'picture-thumb'; t.setAttribute('role', 'img'); t.setAttribute('aria-label', `Finished: ${d.name}`); t.title = d.name;
+    done.push(t);
+  }
+  return h('section', { class: 'reward-block', id: 'picture', 'data-picture': pic.key, 'data-filled': String(p.filled), 'data-finished': String(p.finished) },
+    h('h3', { text: `Bead picture: ${p.filled ? pic.name : 'a surprise'}` }),
+    big,
+    h('p', { id: 'picture-text', text: `${p.filled} of ${total} beads placed. Every bead you earn fills one square.` }),
+    p.finished ? h('p', { class: 'muted small', id: 'picture-done', text: `${p.finished} finished ${p.finished === 1 ? 'picture' : 'pictures'}` }) : null,
+    done.length ? h('div', { class: 'picture-gallery', id: 'picture-gallery' }, done) : null);
+}
+
 function renderRewards() {
   const box = $('rewards');
   box.replaceChildren();
@@ -1177,16 +1274,19 @@ function renderRewards() {
     if (full.jars > 12) shelf.append(h('span', { class: 'muted', text: `+${full.jars - 12}` }));
     box.append(h('section', { class: 'reward-block', id: 'jar', 'data-beads': String(full.beads) },
       h('h3', { text: 'Bead jar' }),
-      h('div', { class: 'jar-row' }, h('div', { class: 'jar' }, jarSvg(full.inJar)),
+      isCozy() ? jarRoom(full) : null,
+      h('div', { class: 'jar-row' }, isCozy() ? null : h('div', { class: 'jar' }, jarSvg(full.inJar)),
         h('div', {},
           h('p', { id: 'jar-text', text: `${full.inJar} of ${JAR_SIZE} beads in this jar` }),
           h('p', { class: 'muted small', id: 'jar-total', text: `${full.beads} beads in all · ${full.jars} full ${full.jars === 1 ? 'jar' : 'jars'} on the shelf` + (full.bonus ? ` · ${full.bonus} bonus` : '') }))),
-      full.jars ? shelf : null));
+      full.jars && !isCozy() ? shelf : null));
+    box.append(pictureBlock(full));
   }
   if (fun('weeks') && weeks) {
     const tw = weeks.thisWeek;
     box.append(h('section', { class: 'reward-block', id: 'weeks', 'data-total': String(weeks.total) },
       h('h3', { text: `Weeks on track: ${weeks.total}` }),
+      isCozy() ? lanternRow(weeks) : null,
       tw && tw.n ? h('p', { id: 'weeks-now', text: `This week so far: ${tw.hits} of ${tw.n} weekly goals on track.` }) : null,
       h('p', { class: 'muted small', text: 'A week counts when most goals are hit. Daily goals need 4 good days, so rest days are fine. Rest weeks and missed weeks never reset the count.' })));
   }
@@ -1204,6 +1304,7 @@ function renderRewards() {
     box.append(h('section', { class: 'reward-block', id: 'badges' },
       h('h3', { text: `Badges · ${full.badges.filter(b => b.earned).length} of ${full.badges.length}` }),
       h('div', { class: 'badges' }, full.badges.map(b => h('div', { class: 'badge ' + (b.earned ? 'earned' : 'locked'), 'data-badge': b.key, 'data-earned': String(b.earned) },
+        isCozy() ? h('img', { class: 'badge-art', src: `art/badge-${b.earned ? b.key : 'locked'}.webp`, alt: '', width: '128', height: '128' }) : null,
         h('strong', { text: (b.earned ? '★ ' : '☆ ') + b.name }), h('small', { text: b.desc }))))));
   }
 }

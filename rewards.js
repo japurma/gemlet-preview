@@ -6,6 +6,16 @@ import { normalizeRule, goalOf, undoneIds, rowWeekReview, weekStartOf, revisionA
 import { addDays, localDate, daysBetween } from './calendar.js';
 
 export const JAR_SIZE = 50;
+
+/**
+ * Bead pictures: every bead earned places one square, and a full picture starts the next one.
+ * Worked out from the bead total alone, so it follows Undo and corrections like the jar does.
+ */
+export function pictureProgress(beads, pictures, cells) {
+  const n = Math.max(0, Math.floor(beads) || 0);
+  const finished = Math.floor(n / cells);
+  return { index: finished % pictures, filled: n % cells, finished };
+}
 export const WELCOME_GAP_DAYS = 3;
 
 export const FUN_FEATURES = {
