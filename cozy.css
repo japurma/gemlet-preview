@@ -341,3 +341,50 @@
 :root[data-look="cozy"] #add-row { min-height: 48px; padding: 6px 14px; font-size: .95rem; box-shadow: none; }
 /* Brighter gems in the rows. */
 :root[data-look="cozy"][data-mode="dark"] .row-card .beads { box-shadow: var(--tray-in), 0 0 14px rgba(255, 190, 230, .10); }
+
+/* ---------- first screen: what do you want help with? ---------- */
+.choices[hidden], #setup-own[hidden] { display: none; }
+.choices-hero { display: block; width: 40%; max-width: 150px; height: auto; margin: -6px auto 4px; }
+.choice-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.choice { display: flex; flex-direction: column; align-items: center; gap: 2px; text-align: center; min-height: 148px; padding: 10px 8px 12px;
+  border-radius: 20px; border: 1px solid var(--line); background: var(--panel, var(--card)); color: var(--ink); font: inherit; cursor: pointer; touch-action: manipulation; }
+.choice img { width: 76px; height: 76px; display: block; }
+.choice strong { font-size: 1.05rem; line-height: 1.2; }
+.choice small { color: var(--muted); font-size: .85rem; line-height: 1.25; }
+.choice-more { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+.choice-more .btn { width: 100%; }
+#setup-back { margin: 0 0 8px; min-height: 48px; }
+
+/* ---------- tap feel: a pressed button sinks a little (not when motion is reduced) ---------- */
+@media (prefers-reduced-motion: no-preference) {
+  :root[data-look="cozy"] .btn, :root[data-look="cozy"] .choice, :root[data-look="cozy"] .chip, :root[data-look="cozy"] .tab, :root[data-look="cozy"] .item-chip { transition: transform .08s ease, filter .08s ease; }
+  :root[data-look="cozy"] .btn:active:not(:disabled), :root[data-look="cozy"] .choice:active, :root[data-look="cozy"] .chip:active, :root[data-look="cozy"] .item-chip:active:not(:disabled) { transform: translateY(2px) scale(.97); filter: brightness(.95); }
+  :root[data-look="cozy"] .tab:active { transform: scale(.94); }
+}
+
+/* ---------- "everything ready is done" on Focus ---------- */
+.alldone { text-align: center; margin: 8px 0 14px; }
+.alldone img { display: block; width: 58%; max-width: 220px; height: auto; margin: 0 auto 4px; }
+.alldone p { margin: 0; font-weight: 700; }
+.preview-box { font-size: .92rem; padding: 8px 12px; }
+.preview-box .btn { min-height: 48px; padding: 6px 14px; }
+
+/* ---------- second audit and PM notes ---------- */
+/* The message sits under the heading, so the heading's buttons stay free. */
+:root[data-look="cozy"] #notice { top: calc(96px + env(safe-area-inset-top)); font-size: .95rem; padding: 8px 12px; }
+/* Empty gem slots are dashed outlines, so "how many are left" is plain to see. */
+:root[data-look="cozy"] .bead[data-fill="0"] { clip-path: none; background: transparent; border: 2px dashed rgba(255, 255, 255, .42); border-radius: 34%; box-sizing: border-box; }
+:root[data-look="cozy"][data-mode="light"] .bead[data-fill="0"] { border-color: rgba(90, 60, 160, .5); }
+/* Review opens on the room: jar, then lanterns, badges and the picture, then the week cards. */
+:root[data-look="cozy"] #review:not([hidden]) { display: flex; flex-direction: column; }
+:root[data-look="cozy"] #review > * { order: 3; }
+:root[data-look="cozy"] #review > #rewards { order: 1; display: flex; flex-direction: column; }
+:root[data-look="cozy"] #rewards > * { order: 6; }
+:root[data-look="cozy"] #rewards > #jar { order: 1; }
+:root[data-look="cozy"] #rewards > #weeks { order: 2; }
+:root[data-look="cozy"] #rewards > #badges { order: 3; }
+:root[data-look="cozy"] #rewards > #picture { order: 4; }
+:root[data-look="cozy"] #rewards > #styles { order: 5; }
+:root[data-look="cozy"] .badges { grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); }
+:root[data-look="cozy"] .badge { padding: 6px 4px; font-size: .82rem; }
+:root[data-look="cozy"] .badge-art { width: 56px; height: 56px; }

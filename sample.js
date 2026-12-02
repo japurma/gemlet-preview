@@ -11,7 +11,9 @@ export function buildSample(now, zone) {
   const rows = [];
   const events = [];
   let seq = 0, order = 0;
-  const start = startOfDate(addDays(today, -24), zone);
+  const start = startOfDate(addDays(today, -45), zone);
+  // One whole calendar week, three weeks back, has no logs at all: a rest week.
+  const restWeek = periodAt('week', startOfDate(addDays(today, -21), zone), zone, 1).key;
   const iso = t => new Date(t).toISOString();
   const add = (name, category, subgroup, r, extra = {}) => {
     const row = { id: 'sample-' + name.toLowerCase().replace(/[^a-z0-9]+/g, '-'), name, category, subgroup, order: ++order, archived: false,
@@ -24,6 +26,7 @@ export function buildSample(now, zone) {
     const day = addDays(today, -daysAgo);
     const t = Math.min(now - (seq % 7) * 1000, startOfDate(day, zone) + hour * 3600000 + (seq % 50) * 60000);
     if (localDate(t, zone) !== day) return;
+    if (periodAt('week', t, zone, 1).key === restWeek) return;
     const r = normalizeRule(row.revisions[0].rule);
     const { items: _names, ...plain } = r;
     const e = { id: `sample-log-${++seq}`, type: 'log', seq, rowId: row.id, revision: 1, amount, unit: r.unit, rule: plain,
@@ -41,20 +44,20 @@ export function buildSample(now, zone) {
   add('Replace air filter', 'Household', null, rule(1, 1, 'times', 'quarter'));
 
   // Three weeks of ordinary use: most days, not all; one quiet week in the middle.
-  for (let d = 23; d >= 0; d--) {
+  for (let d = 44; d >= 0; d--) {
     const quiet = d >= 9 && d <= 13;
     if (quiet) continue;
     const full = d % 3 !== 1;
     const reps = d === 0 ? 6 : full ? 10 : 6;
     for (let i = 0; i < reps; i++) log(push, d, 7 + i * 0.3, 5);
     if (d % 2 === 0 && d !== 0) for (let i = 0; i < 4; i++) log(squats, d, 8 + i * 0.2, 10);
-    for (let i = 0; i < (d === 0 ? 3 : 6 + (d % 3)); i++) log(water, d, 9 + i, 1);
+    for (let i = 0; i < (d === 0 ? 3 : full ? 8 : 5); i++) log(water, d, 9 + i, 1);
     if (d !== 0 && d % 4 !== 3) for (const it of stretch.revisions[0].rule.items) log(stretch, d, 20, 1, it.id);
   }
   log(stretch, 0, 7, 1, 'touch-toes');
   // Walking: separate days, up to three in each calendar week.
   const perWeek = new Map();
-  for (let d = 22; d >= 1; d -= 2) {
+  for (let d = 44; d >= 1; d -= 2) {
     if (d >= 9 && d <= 13) continue;
     const key = periodAt('week', startOfDate(addDays(today, -d), zone), zone, 1).key;
     if ((perWeek.get(key) || 0) >= 3) continue;
@@ -62,7 +65,7 @@ export function buildSample(now, zone) {
     log(walk, d, 18, 1);
   }
   const lw = new Map();
-  for (const d of [20, 17, 15, 6, 3, 1]) {
+  for (const d of [43, 41, 39, 36, 34, 32, 29, 27, 25, 20, 17, 15, 6, 3, 1]) {
     const key = periodAt('week', startOfDate(addDays(today, -d), zone), zone, 1).key;
     if ((lw.get(key) || 0) >= 3) continue;
     lw.set(key, (lw.get(key) || 0) + 1);

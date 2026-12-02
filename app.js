@@ -26,7 +26,7 @@ import {
 } from './rewards.js';
 import { PICTURES, PICTURE_PALETTE, PICTURE_SIZE } from './pictures.js';
 
-export const APP_VERSION = 'm4.0-2026-12-02.2';
+export const APP_VERSION = 'm4.0-2026-12-02.3';
 
 const $ = id => document.getElementById(id);
 let store;
@@ -175,6 +175,38 @@ function render() {
     .filter(x => typeof x === 'number' && isFinite(x) && x > t)));
 }
 
+// The first screen in the compact look: what do you want help with? Each choice opens a
+// starter pack (nothing is added until Add is tapped there), a plain to-do list, or the
+// one-row form.
+const FIRST_CHOICES = [
+  { key: 'stronger', title: 'Get stronger', sub: 'Push-ups, squats and friends', art: 'strength' },
+  { key: 'movement', title: 'Move more', sub: 'Walking, stretching, steps', art: 'moving' },
+  { key: 'skincare', title: 'A daily routine', sub: 'Morning and evening checklists', art: 'skincare' },
+  { key: 'household', title: 'Home jobs', sub: 'Laundry, cleaning, the weekly round', art: 'household' },
+  { key: 'appointments', title: 'Appointments', sub: 'Dentist, haircut and other visits', art: 'appointments' },
+  { key: 'todos', title: 'Just a to-do list', sub: 'Quick things to remember', art: 'todos' },
+];
+
+function showOwnRow(show) {
+  $('setup-own').hidden = !show;
+  $('setup-choices').hidden = show;
+  $('setup-title').textContent = show ? 'Your first row' : 'What do you want help with?';
+  $('setup-lead').textContent = show ? 'Start with one row. You can change it now or later, and add more any time.' : 'Pick one to start. You can add more, change anything or remove it later.';
+  if (show) $('setup-own').querySelector('input')?.focus();
+}
+
+async function chooseFirst(c) {
+  if (c.key === 'todos') {
+    // A board with only to-dos: the first screen is done, and the to-do box is ready to type in.
+    if ((await guarded(null, () => store.setKv('setupDone', true).then(() => true))) === undefined) return;
+    await reload();
+    $('todo-title')?.focus();
+    return;
+  }
+  openPacks();
+  choosePack(PACKS.find(p => p.key === c.key));
+}
+
 function renderSetup() {
   const starter = STARTERS.find(s => s.key === FIRST_STARTER);
   const form = rowForm({ name: starter.name, category: starter.category, subgroup: starter.subgroup, rule: starter.rule }, 'setup');
@@ -192,7 +224,18 @@ function renderSetup() {
   } }, form, err, h('div', { class: 'dialog-actions' }, other, start),
     h('p', { class: 'muted small' }, 'Or start with a ready-made set: ',
       h('button', { class: 'link-btn', type: 'button', id: 'setup-packs', text: 'Browse starter packs', onclick: () => openPacks() })));
-  $('setup-form').append(f);
+  const choices = h('div', { id: 'setup-choices', class: 'choices' },
+    h('img', { class: 'choices-hero', src: 'art/empty-board.webp', alt: '', width: '360', height: '270' }),
+    h('div', { class: 'choice-grid' }, FIRST_CHOICES.map(c => h('button', { class: 'choice', type: 'button', 'data-choice': c.key, onclick: () => chooseFirst(c) },
+      h('img', { src: `art/spot-${c.art}.webp`, alt: '', width: '112', height: '112' }),
+      h('strong', { text: c.title }), h('small', { text: c.sub })))),
+    h('div', { class: 'choice-more' },
+      h('button', { class: 'btn btn-light', type: 'button', id: 'setup-all', text: 'See all starter packs', onclick: () => openPacks() }),
+      h('button', { class: 'btn btn-light', type: 'button', id: 'setup-blank', text: 'Start with one row of my own', onclick: () => showOwnRow(true) })));
+  const back = h('button', { class: 'link-btn', type: 'button', id: 'setup-back', text: '‹ Back to the choices', onclick: () => showOwnRow(false) });
+  $('setup-form').append(choices, h('div', { id: 'setup-own' }, isCozy() ? back : null, f));
+  // The other looks keep the one-row form as the first screen.
+  if (isCozy()) showOwnRow(false); else choices.hidden = true;
 }
 
 function renderFocus() {
@@ -224,7 +267,10 @@ function renderFocus() {
   if (!list.length) {
     const msg = { ready: 'Nothing is ready right now.', unfinished: 'Every row has reached its goal.', today: 'Nothing logged today yet.', reached: 'No goals reached yet in this period.' }[o.filter];
     // A board with only to-dos gets no talk about rows.
-    if (hasRows || !state.rows.some(r => r.todo && !r.archived)) box.append(h('p', { class: 'muted empty', text: hasRows ? msg : 'No active rows. Tap “Add row” to add one.' }));
+    // In the compact look, "nothing left to do" gets its own small picture.
+    if (isCozy() && hasRows && o.filter === 'ready' && states.some(s => !s.row.archived && !s.row.todo && s.reached)) {
+      box.append(h('div', { class: 'alldone', id: 'alldone' }, h('img', { src: 'art/empty-alldone.webp', alt: '', width: '360', height: '270' }), h('p', { class: 'empty', text: 'Everything ready is done for now.' })));
+    } else if (hasRows || !state.rows.some(r => r.todo && !r.archived)) box.append(h('p', { class: 'muted empty', text: hasRows ? msg : 'No active rows. Tap “Add row” to add one.' }));
     if (o.filter === 'ready') {
       const next = states.filter(s => !s.row.archived && !s.row.todo && !s.reached && s.waitUntil).sort((a, b) => a.waitUntil - b.waitUntil)[0];
       if (next) box.append(h('p', { class: 'muted', id: 'focus-next', text: `Next up: ${next.row.name}, ${whenLabel(next.waitUntil)}.` }));
@@ -1121,9 +1167,10 @@ function noticeToast() {
   const n = $('notice');
   clearTimeout(noticeToast.timer);
   if (!isCozy() || !ui.notice) { n.classList.remove('toast-gone'); ui.noticeShown = ui.notice || ''; return; }
-  if (ui.noticeShown !== ui.notice) { ui.noticeShown = ui.notice; ui.noticeUntil = performance.now() + Math.min(12000, 5000 + ui.notice.length * 40); }
+  if (ui.noticeShown !== ui.notice) { ui.noticeShown = ui.notice; ui.noticeUntil = performance.now() + Math.min(6000, 2500 + ui.notice.length * 30); }
   const left = ui.noticeUntil - performance.now();
-  n.classList.toggle('toast-gone', left <= 0);
+  // One message at a time: while the big celebration is up, it says it all.
+  n.classList.toggle('toast-gone', left <= 0 || !$('celebrate').hidden);
   if (left > 0) noticeToast.timer = setTimeout(noticeToast, left + 30);
 }
 
@@ -1575,6 +1622,7 @@ function renderUndo() {
   const btn = $('undo');
   clearTimeout(renderUndo.timer);
   if (!undoStillValid(undo, target, row, now(), state.zone)) {
+    ui.undoSeen = true;
     bar.hidden = true;
     bar.classList.remove('mini');
     btn.textContent = 'Undo';
@@ -1585,6 +1633,9 @@ function renderUndo() {
   // in the same corner of the screen, for as long as Undo is still valid. The button itself
   // never moves in the page, so it stays in view when the page is scrolled and keeps keyboard
   // or VoiceOver focus. The Undo rules don't change.
+  // A log that was already there when the page opened (a reload, or the next day) gets the
+  // pill straight away: the full bar is only for a log just made on this screen.
+  if (!ui.undoSeen) { ui.undoSeen = true; ui.undoFor = undo.eventId; ui.undoBarUntil = 0; }
   if (ui.undoFor !== undo.eventId) { ui.undoFor = undo.eventId; ui.undoBarUntil = performance.now() + UNDO_BAR_MS; }
   const left = ui.undoBarUntil - performance.now();
   const mini = left <= 0;
