@@ -1,0 +1,2330 @@
+// Bead Board M2: board, Focus and editor UI. Storage is the source of truth; every change
+// reloads and re-renders. Times and dates use the board time zone saved on this device.
+import {
+  UNITS, AMOUNT_UNITS, PERIODS, COUNTING, CATEGORIES, WORKOUT_GROUPS, MAX_BEADS, goalOf, presetLabel, effortFirst,
+  explainRule, progressText, checkLogAmount, groupRows, moveRow, unitWord, undoneIds, liveLogs, validateRule, validateRowMeta,
+  rowState, focusList, normalizeRule, revisionAt, pendingRevision, MAX_PINS, weekReview, weekStartOf, boardOrder,
+  daysSinceLastLog, WELCOME_BACK_DAYS, isWelcomeBack, isChecklist, checklistRule, MAX_ITEM_NAME, FOCUS_FILTERS, FOCUS_SORTS,
+  TODOS_LABEL, MAX_TODO_TITLE, validateDue, dueInstant, dueLabel, doneTodos,
+} from './model.js';
+import { openStore, newId, undoStillValid, safetyStack, boardSummary, SAFETY_COPIES } from './store.js';
+import { deviceZone, localDate, addDays, startOfDate, dateLabel, instantLabel, isDateKey, isClockTime, zonedTime, partsIn } from './calendar.js';
+import { buildIcs, icsFileName } from './ics.js';
+import { IS_PREVIEW, CACHE_PREFIX, CHANNEL, DB_NAME } from './channel.js';
+import { APP_TITLE, W } from './words.js';
+import { buildSample } from './sample.js';
+import { PACKS, LEVELS, DEFAULT_LEVEL, itemLine, onBoard, isOnBoard, hasSeparate, packSelection, routinesOffNote } from './packs.js';
+import {
+  readyTodos, comingUp, todoReady, showDate, whenText, repeatText, validateRepeat, taskMessage, readTaskLink,
+  DEFAULT_SHOW_DAYS, SHOW_CHOICES, REPEAT_UNITS, MAX_REPEAT,
+} from './todos.js';
+import { STARTERS, FIRST_STARTER } from './templates.js';
+import { makeBackup, readBackup, backupFileName } from './backup.js';
+import { mostUsed, setsToday, bestDay, chartSeries, routineProgress, MAX_NOTE } from './extras.js';
+import {
+  FUN_FEATURES, funOn, computeRewards, weeksOnTrack, suggestThree, activeStyle, BEAD_STYLES, JAR_SIZE, stampFunOff,
+} from './rewards.js';
+
+export const APP_VERSION = 'm4.0-2026-12-02.1';
+
+const $ = id => document.getElementById(id);
+let store;
+let state = { rows: [], events: [], kv: {}, zone: 'UTC' };
+let states = [];
+const ui = {
+  view: 'focus', exactFor: null, moreFor: null, rowMsg: {}, pop: null, archivedOpen: false, nextChange: Infinity,
+  notice: '', reviewWeek: null, pendingImport: null,
+  focus: { filter: 'ready', category: '', subgroup: '', period: '', sort: 'board' },
+};
+
+function h(tag, attrs = {}, ...children) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k === 'class') el.className = v;
+    else if (k === 'text') el.textContent = v;
+    else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else if (k === 'style') el.style.cssText = v;
+    else el.setAttribute(k, v === true ? '' : v);
+  }
+  for (const c of children.flat()) if (c !== null && c !== undefined && c !== false) el.append(c);
+  return el;
+}
+
+function announce(text) {
+  const s = $('status');
+  s.textContent = '';
+  requestAnimationFrame(() => { s.textContent = text; });
+  s.dataset.last = text;
+}
+
+const now = () => store.now();
+
+/**
+ * Runs a save. If it fails, nothing pretends to have worked: the row (or the page) says
+ * "Not saved. Try again." and the board is redrawn from what is really stored (review F1).
+ */
+async function guarded(rowId, fn) {
+  try { return await fn(); }
+  catch (err) {
+    const text = store.closed ? 'A newer version is ready. Reloading…' : 'Not saved. Try again.';
+    if (rowId) ui.rowMsg[rowId] = { text, error: true }; else ui.notice = text;
+    announce(text);
+    try { await reload(); } catch { render(); }
+    return undefined;
+  }
+}
+
+async function reload() {
+  state = await store.loadAll();
+  // A bonus switched off before switch-off dates were kept gets today's date once (review J1).
+  const today = localDate(now(), state.zone);
+  if (stampFunOff(state.kv.settings, today)) {
+    try { state.kv.settings = await store.stampFunOff(today); } catch { /* tried again next time */ }
+  }
+  await ensurePicks();
+  pruneAlerts();
+  render();
+}
+
+const settingsOf = () => state.kv.settings || {};
+const fun = key => funOn(settingsOf(), key);
+let rewards = null;
+
+/** Today's three: chosen once per board date from Ready now, then kept (kv 'picks'). */
+async function ensurePicks() {
+  if (!fun('three') || !state.rows.length) return;
+  const today = localDate(now(), state.zone);
+  const picks = state.kv.picks || {};
+  if (picks[today]) return;
+  const t = now();
+  const undone = undoneIds(state.events);
+  const ids = suggestThree(state.rows.map(r => rowState(r, state.events, t, state.zone, undone)));
+  if (!ids.length) return;
+  // Merged inside one write and never pruned (review H2, H6).
+  try { state.kv.picks = await store.savePicks(today, ids); } catch { /* not essential */ }
+}
+
+const rowById = id => state.rows.find(r => r.id === id);
+const stateOf = id => states.find(s => s.row.id === id);
+
+function ruleSummary(rule) {
+  const r = normalizeRule(rule);
+  const goal = goalOf(r);
+  // A checklist is described by its own list, so History keeps each earlier list readable.
+  const amount = r.items ? `checklist (${r.items.map(i => i.name).join(', ')})`
+    : r.counting === 'distinct-day' ? `${goal} separate ${unitWord('days', goal)}` : `${goal} ${unitWord(r.unit, goal)}`;
+  return r.period === 'once' ? `${amount}, one time` : `${amount} ${PERIODS[r.period].every}`;
+}
+
+function periodTitle(key, zone) {
+  if (!key || key.startsWith('once')) return 'One-time';
+  const [kind, start] = [key[0], key.slice(2)];
+  const [y, m] = start.split('-').map(Number);
+  if (kind === 'd') return dateLabel(start, zone);
+  if (kind === 'w') return 'Week of ' + dateLabel(start, zone);
+  if (kind === 'm') return new Date(Date.UTC(y, m - 1, 15)).toLocaleString('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' });
+  return `Q${Math.floor((m - 1) / 3) + 1} ${y}`;
+}
+
+// ---------- rendering ----------
+/** Row states and rewards for the current data and time (no drawing). */
+function derive() {
+  const t = now();
+  const undone = undoneIds(state.events);
+  states = state.rows.map(r => rowState(r, state.events, t, state.zone, undone));
+  rewards = computeRewards(state, localDate(t, state.zone), state.zone);
+}
+
+function render() {
+  $('boot').hidden = true;
+  derive();
+  const t = now();
+  document.documentElement.dataset.beads = fun('styles') ? activeStyle(settingsOf(), rewards) : 'classic';
+  applyLook();
+  const hasRows = state.rows.length > 0;
+  const showSetup = !hasRows && !state.kv.setupDone;
+  $('setup').hidden = !showSetup;
+  $('add-row').hidden = showSetup;
+  $('tabs').hidden = showSetup;
+  if (showSetup && !$('setup-form').childElementCount) renderSetup();
+  for (const v of ['focus', 'board', 'review']) $('tab-' + v).setAttribute('aria-pressed', String(ui.view === v));
+  renderHead(showSetup);
+  // The preview copy says what it is until it has a board; after that the footer mark and Settings do.
+  $('preview-box').hidden = !IS_PREVIEW || hasRows;
+  $('focus').hidden = showSetup || ui.view !== 'focus';
+  $('board-view').hidden = showSetup || ui.view !== 'board';
+  $('review').hidden = showSetup || ui.view !== 'review';
+  $('notice').hidden = !ui.notice;
+  $('notice').textContent = ui.notice;
+  noticeToast();
+  if (!$('focus').hidden) renderFocus();
+  else for (const id of ['focus-list', 'todo-list', 'coming-list', 'done-box']) $(id).replaceChildren(); // nothing stale (or doubled) while another tab shows
+  if (!$('board-view').hidden) { renderBoard(); renderArchived(); } else { $('board').replaceChildren(); $('archived-list').replaceChildren(); }
+  if (!$('review').hidden) { renderReview(); renderRewards(); } else { $('review-list').replaceChildren(); $('rewards').replaceChildren(); }
+  renderUndo();
+  renderZone();
+  // When the next day, reset or waiting row comes due, refresh by itself.
+  const tomorrow = startOfDate(addDays(localDate(t, state.zone), 1), state.zone);
+  ui.nextChange = Math.min(tomorrow, ...states.flatMap(s => [s.waitUntil, s.nextReset, s.pending && s.pending.effectiveFrom]
+    .filter(x => typeof x === 'number' && isFinite(x) && x > t)));
+}
+
+function renderSetup() {
+  const starter = STARTERS.find(s => s.key === FIRST_STARTER);
+  const form = rowForm({ name: starter.name, category: starter.category, subgroup: starter.subgroup, rule: starter.rule }, 'setup');
+  const err = h('p', { class: 'error', role: 'alert', id: 'setup-error' });
+  const start = h('button', { class: 'btn btn-big', type: 'submit', id: 'setup-start', text: 'Start with this row' });
+  const other = h('button', { class: 'link-btn', type: 'button', id: 'setup-other', text: 'Choose a different starter', onclick: () => openPicker() });
+  const f = h('form', { novalidate: true, onsubmit: async e => {
+    e.preventDefault();
+    const data = readForm(f);
+    const problems = [...validateRowMeta(data), ...validateRule(data.rule)];
+    if (problems.length) { err.textContent = problems.join(' '); return; }
+    try { await store.addRow(data); } catch { err.textContent = 'Not saved. Try again.'; return; }
+    announce(`${data.name} added. ${explainRule(data.rule)}`);
+    await reload();
+  } }, form, err, h('div', { class: 'dialog-actions' }, other, start),
+    h('p', { class: 'muted small' }, 'Or start with a ready-made set: ',
+      h('button', { class: 'link-btn', type: 'button', id: 'setup-packs', text: 'Browse starter packs', onclick: () => openPacks() })));
+  $('setup-form').append(f);
+}
+
+function renderFocus() {
+  const o = ui.focus;
+  $('f-filter').value = o.filter;
+  $('f-category').value = o.category;
+  $('f-subgroup-wrap').hidden = o.category !== 'Workouts';
+  $('f-subgroup').value = o.subgroup;
+  $('f-period').value = o.period;
+  $('f-sort').value = o.sort;
+  renderFilterBar();
+  renderTodos();
+  renderQuick();
+  renderRoutinePanel();
+  renderThree();
+  const list = focusList(states, o);
+  // A row that has just reached its goal does not vanish from Ready now: it stays where it
+  // was for a few seconds, saying so, and then moves to "Done today" at the bottom.
+  const lingering = o.filter === 'ready' && ui.justDone && performance.now() < ui.justDone.until ? stateOf(ui.justDone.rowId) : null;
+  if (lingering && !list.includes(lingering) && !lingering.row.archived && !lingering.row.todo) {
+    const order = boardOrder(state.rows).map(r => r.id);
+    const at = list.findIndex(s => order.indexOf(s.row.id) > order.indexOf(lingering.row.id));
+    list.splice(at < 0 ? list.length : at, 0, lingering);
+  }
+  const box = $('focus-list');
+  box.replaceChildren();
+  box.dataset.count = String(list.length);
+  const hasRows = state.rows.some(r => !r.archived && !r.todo);
+  if (!list.length) {
+    const msg = { ready: 'Nothing is ready right now.', unfinished: 'Every row has reached its goal.', today: 'Nothing logged today yet.', reached: 'No goals reached yet in this period.' }[o.filter];
+    // A board with only to-dos gets no talk about rows.
+    if (hasRows || !state.rows.some(r => r.todo && !r.archived)) box.append(h('p', { class: 'muted empty', text: hasRows ? msg : 'No active rows. Tap “Add row” to add one.' }));
+    if (o.filter === 'ready') {
+      const next = states.filter(s => !s.row.archived && !s.row.todo && !s.reached && s.waitUntil).sort((a, b) => a.waitUntil - b.waitUntil)[0];
+      if (next) box.append(h('p', { class: 'muted', id: 'focus-next', text: `Next up: ${next.row.name}, ${whenLabel(next.waitUntil)}.` }));
+    }
+  }
+  for (const s of list) box.append(rowCard(s, null));
+  // Compact look: when each kind of row resets is said once here, not on every card.
+  const words = { day: 'Daily rows', week: 'Weekly rows', month: 'Monthly rows', quarter: 'Quarterly rows' };
+  const resets = isCozy() ? Object.keys(words).map(p => {
+    const s = list.find(x => x.rule.period === p && x.status === 'ready' && /^Resets /.test(x.note || ''));
+    return s ? `${words[p]}: ${s.note.charAt(0).toLowerCase()}${s.note.slice(1)}` : null;
+  }).filter(Boolean) : [];
+  $('reset-caption').hidden = !resets.length;
+  $('reset-caption').textContent = resets.join(' · ');
+  renderDoneToday(lingering);
+}
+
+/** One Filter button for Show, Sort, Category and Resets, with what is active said beside it. */
+function renderFilterBar() {
+  const o = ui.focus;
+  const hasRows = state.rows.some(r => !r.archived && !r.todo);
+  $('f-bar').hidden = !hasRows;
+  if (!hasRows) ui.filtersOpen = false;
+  $('f-controls').hidden = !ui.filtersOpen;
+  $('f-toggle').setAttribute('aria-expanded', String(!!ui.filtersOpen));
+  const parts = [FOCUS_FILTERS[o.filter], o.category && (o.subgroup && o.category === 'Workouts' ? `${o.category} · ${o.subgroup}` : o.category),
+    o.period && PERIODS[o.period].label, o.sort !== 'board' && FOCUS_SORTS[o.sort]].filter(Boolean);
+  $('f-active').textContent = parts.join(' · ');
+  $('f-active').dataset.filter = o.filter;
+}
+
+/**
+ * "Done today (n)": rows whose goal is reached and that were logged today, collapsed at the
+ * bottom of Ready now, so a finished row is still there to open (history, corrections).
+ */
+function renderDoneToday(lingering) {
+  const box = $('done-today');
+  const done = ui.focus.filter === 'ready'
+    ? focusList(states, { ...ui.focus, filter: 'reached' }).filter(s => s.countedToday && s !== lingering)
+    : [];
+  if (!done.length) { box.replaceChildren(); return; }
+  box.replaceChildren(
+    h('button', { class: 'group-toggle', type: 'button', id: 'done-today-toggle', 'aria-expanded': String(!!ui.doneTodayOpen), 'aria-controls': 'done-today-list',
+      onclick: () => { ui.doneTodayOpen = !ui.doneTodayOpen; render(); } }, h('span', { text: `Done today (${done.length})` })),
+    h('div', { id: 'done-today-list', hidden: !ui.doneTodayOpen }, ui.doneTodayOpen ? done.map(s => rowCard(s, null)) : []));
+}
+
+// ---------- quick tasks (to-dos) ----------
+// A to-do is added from just a title, finished with one tap, and then leaves the list by
+// itself. Its log stays in History and the weekly review, and Undo brings it back. A to-do
+// with a date waits in Coming up and enters the To-dos list on its day (or some days before).
+const COMING_LABEL = 'Coming up';
+const todayKey = () => localDate(now(), state.zone);
+/** Rows that can be logged now, leaving out to-dos still waiting in Coming up. */
+const readyCount = () => { const today = todayKey(); return states.filter(s => s.ready && (!s.row.todo || todoReady(s.row, today))).length; };
+
+function renderTodos() {
+  const today = todayKey();
+  const list = readyTodos(states, today);
+  const coming = comingUp(states, today);
+  $('todos-title').hidden = !list.length;
+  $('todos-title').textContent = `${TODOS_LABEL} (${list.length})`;
+  $('todo-list').dataset.count = String(list.length);
+  $('todo-list').replaceChildren(...list.map(s => todoCard(s, false)));
+  const moved = ui.moved && rowById(ui.moved.rowId) ? ui.moved : null;
+  $('todo-moved').hidden = !moved;
+  if (moved) $('todo-moved-text').textContent = moved.text;
+  const open = !(state.kv.collapsed || {})[COMING_LABEL];
+  $('coming').hidden = !coming.length;
+  $('coming-toggle').setAttribute('aria-expanded', String(open));
+  $('coming-title').textContent = `${COMING_LABEL} (${coming.length})`;
+  $('coming-list').hidden = !open;
+  $('coming-list').dataset.count = String(coming.length);
+  $('coming-list').replaceChildren(...(open ? coming.map(s => todoCard(s, true)) : []));
+  $('done-box').replaceChildren(...doneSection());
+}
+
+function todoCard(st, coming) {
+  const row = st.row;
+  const due = row.due && !validateDue(row.due).length ? row.due : null;
+  const when = whenText(row, todayKey(), state.zone);
+  const again = repeatText(row.repeat);
+  const toggle = (key, id) => () => {
+    const open = ui[key] === id;
+    ui.todoMore = null; ui.remindFor = null; ui.remindDraft = null; ui.rowMsg[id] = null;
+    if (!open) ui[key] = id;
+    render();
+  };
+  const card = h('article', { class: 'todo-card', 'data-todo': row.id, 'data-name': row.name, 'data-coming': coming ? 'true' : null },
+    h('div', { class: 'todo-main' },
+      h('button', { class: 'btn todo-done', type: 'button', 'data-action': 'done', 'aria-label': `Done: ${row.name}`, text: 'Done', onclick: () => logAmount(st, 1) }),
+      h('div', { class: 'todo-text' },
+        h('p', { class: 'row-name', text: row.name }),
+        when ? h('p', { class: 'todo-due', 'data-due': due ? `${due.date}T${due.time || ''}` : '', text: when }) : null,
+        again ? h('p', { class: 'todo-due', 'data-repeat': '', text: again }) : null)),
+    h('div', { class: 'todo-links' },
+      coming ? null : h('button', { class: 'link-btn', type: 'button', 'data-action': 'tomorrow', 'aria-label': `Move ${row.name} to tomorrow`, text: 'Tomorrow', onclick: () => tomorrow(row) }),
+      h('button', { class: 'link-btn', type: 'button', 'data-action': 'remind', 'aria-expanded': String(ui.remindFor === row.id),
+        'aria-label': `Date and reminder for ${row.name}`, text: 'Date & reminder…', onclick: toggle('remindFor', row.id) }),
+      h('button', { class: 'link-btn', type: 'button', 'data-action': 'todo-more', 'aria-expanded': String(ui.todoMore === row.id),
+        'aria-label': `More for ${row.name}`, text: 'More', onclick: toggle('todoMore', row.id) })));
+  const msg = ui.rowMsg[row.id];
+  if (msg) card.append(h('p', { class: 'row-msg' + (msg.error ? ' error' : ' note'), role: msg.error ? 'alert' : null, text: msg.text }));
+  if (ui.remindFor === row.id) card.append(whenPanel(row, due));
+  if (ui.todoMore === row.id) {
+    card.append(h('div', { class: 'todo-panel row-more', 'data-panel': 'more' },
+      h('button', { class: 'btn btn-light', type: 'button', 'data-action': 'send', text: 'Send to someone', onclick: () => sendTask(row) }),
+      h('button', { class: 'btn btn-light', type: 'button', 'data-action': 'rename', text: 'Rename', onclick: () => renameTodo(row) }),
+      h('button', { class: 'btn btn-light', type: 'button', 'data-action': 'history', text: 'History', onclick: () => openHistory(row) }),
+      h('button', { class: 'btn btn-light', type: 'button', 'data-action': 'remove', text: 'Remove', onclick: () => { ui.todoMore = null; archive(row, true); } })));
+  }
+  return card;
+}
+
+const REMIND_HONEST = 'Bead Board can’t alert you by itself. “Get Calendar file” makes a file for the date and time above: open it and tap “Add to Calendar”. After adding it, check the “Alert” line on the event in Calendar. The reminder then lives in Calendar, so change or delete it there.';
+const ALERTS = [[0, 'At that time'], [15, '15 minutes before'], [60, '1 hour before'], [1440, '1 day before']];
+// On an iPhone, a "15 minutes before" alert from this file was kept; an at-the-time alert was
+// not seen to be (it may have been missed by hand), so "before" is the default.
+const DEFAULT_ALERT = 15;
+// A3: the alert chosen for a to-do is remembered on this device (not in the board or its
+// backups), so the panel shows it again after Save, after a Calendar file, and after a reload.
+// Each channel has its own key: the preview copy shares the web address with the real app
+// and must never read or write the real app's remembered alerts.
+const ALERT_KEY = DB_NAME + '-alerts';
+const alertMap = () => { try { const m = JSON.parse(localStorage.getItem(ALERT_KEY) || '{}'); return m && typeof m === 'object' && !Array.isArray(m) ? m : {}; } catch { return {}; } };
+function alertFor(rowId) {
+  const m = alertMap();
+  // A repeating to-do's next occurrence starts with the alert chosen for the one it came from.
+  let id = rowId;
+  for (let i = 0; i < 50 && id; i++) {
+    if (ALERTS.some(([n]) => n === m[id])) return m[id];
+    const row = state.rows.find(r => r.id === id);
+    const from = row && row.spawnedBy ? state.events.find(e => e.id === row.spawnedBy) : null;
+    id = from ? from.rowId : null;
+  }
+  return DEFAULT_ALERT;
+}
+const alertKept = id => state.rows.some(r => r.id === id && r.todo && !r.archived);
+function rememberAlert(rowId, minutes) {
+  if (!ALERTS.some(([n]) => n === minutes)) return;
+  try {
+    const m = alertMap();
+    for (const id of Object.keys(m)) if (!alertKept(id)) delete m[id];
+    m[rowId] = minutes;
+    localStorage.setItem(ALERT_KEY, JSON.stringify(m));
+  } catch { /* private mode: the choice then lasts until the panel closes */ }
+}
+/** Drops the remembered alert of every to-do that is no longer on the board. */
+function pruneAlerts() {
+  try {
+    const m = alertMap();
+    const gone = Object.keys(m).filter(id => !alertKept(id));
+    if (!gone.length) return;
+    for (const id of gone) delete m[id];
+    if (Object.keys(m).length) localStorage.setItem(ALERT_KEY, JSON.stringify(m)); else localStorage.removeItem(ALERT_KEY);
+  } catch { /* nothing to clean */ }
+}
+/** The alert a Calendar file really holds, in minutes before the event (read from the file). */
+function alertInFile(text) {
+  const m = /^TRIGGER:(?:-PT(\d+)M|PT0S)\s*$/m.exec(text);
+  return m ? Number(m[1] || 0) : null;
+}
+const alertWords = minutes => { const t = (ALERTS.find(([n]) => n === minutes) || ALERTS[0])[1]; return t.charAt(0).toLowerCase() + t.slice(1); };
+const canShareIcs = () => {
+  try { return !!(navigator.canShare && navigator.canShare({ files: [new File(['x'], 'x.ics', { type: 'text/calendar' })] })); } catch { return false; }
+};
+
+/** Date, time, when it shows, repeat, and the Calendar reminder for one to-do. */
+function whenPanel(row, due) {
+  const today = todayKey();
+  const draft = ui.remindDraft || (ui.remindDraft = {
+    date: due ? due.date : '', time: (due && due.time) || '',
+    showDays: Number.isInteger(row.showDays) ? row.showDays : DEFAULT_SHOW_DAYS,
+    every: row.repeat ? String(row.repeat.every) : '', unit: row.repeat ? row.repeat.unit : 'days', alert: alertFor(row.id),
+  });
+  const bind = (el, key, num) => { el.addEventListener('input', () => { draft[key] = num ? Number(el.value) : el.value; }); el.addEventListener('change', () => { draft[key] = num ? Number(el.value) : el.value; }); return el; };
+  const date = bind(h('input', { type: 'date', id: 'remind-date', value: draft.date }), 'date');
+  const time = bind(h('input', { type: 'time', id: 'remind-time', value: draft.time }), 'time');
+  const shows = [...new Set([...SHOW_CHOICES, draft.showDays])].sort((a, b) => a - b);
+  const show = bind(h('select', { id: 'todo-show' }, shows.map(n => h('option', { value: String(n), selected: n === draft.showDays, text: n === 0 ? 'On the day' : n === 1 ? '1 day before' : `${n} days before` }))), 'showDays', true);
+  const every = bind(h('input', { type: 'number', id: 'repeat-every', inputmode: 'numeric', min: '1', max: String(MAX_REPEAT), step: '1', value: draft.every, placeholder: 'No repeat' }), 'every');
+  const unit = bind(h('select', { id: 'repeat-unit' }, Object.keys(REPEAT_UNITS).map(u => h('option', { value: u, selected: u === draft.unit, text: u }))), 'unit');
+  const alert = bind(h('select', { id: 'remind-alert' }, ALERTS.map(([n, t]) => h('option', { value: String(n), selected: n === draft.alert, text: t }))), 'alert', true);
+  alert.addEventListener('change', () => rememberAlert(row.id, Number(alert.value)));
+  const close = () => { ui.remindFor = null; ui.remindDraft = null; ui.rowMsg[row.id] = null; render(); };
+  return h('div', { class: 'todo-panel', 'data-panel': 'remind' },
+    h('div', { class: 'field-row' },
+      h('div', {}, h('label', { for: 'remind-date', text: 'Date (optional)' }), date),
+      h('div', {}, h('label', { for: 'remind-time', text: 'Time (optional)' }), time)),
+    h('label', { for: 'todo-show', text: 'Show it in To-dos' }), show,
+    h('p', { class: 'muted small', text: 'Until then a dated to-do waits in Coming up.' }),
+    h('label', { for: 'repeat-every', text: 'Repeat after it’s done: again…' }),
+    h('div', { class: 'field-row' }, h('div', {}, every), h('div', {}, unit)),
+    h('p', { class: 'muted small', text: '…after I finish it. Leave empty for no repeat.' }),
+    h('div', { class: 'row-actions' },
+      h('button', { class: 'btn', type: 'button', 'data-action': 'when-save', text: 'Save', onclick: () => saveWhen(row) }),
+      due ? h('button', { class: 'btn btn-light', type: 'button', 'data-action': 'remind-clear', text: 'Remove date', onclick: () => clearReminder(row) }) : null,
+      h('button', { class: 'btn btn-light', type: 'button', 'data-action': 'remind-close', text: 'Close', onclick: close })),
+    h('h3', { text: 'Remind me at…' }),
+    h('p', { class: 'muted small', id: 'remind-honest', text: REMIND_HONEST }),
+    h('label', { for: 'remind-alert', text: 'Alert' }), alert,
+    h('div', { class: 'row-actions todo-remind-actions' },
+      h('button', { class: 'btn', type: 'button', 'data-action': 'remind-save', text: 'Get Calendar file', onclick: () => saveReminder(row, 'save') }),
+      canShareIcs() ? h('button', { class: 'btn btn-light', type: 'button', 'data-action': 'remind-share', text: 'Share Calendar file…', onclick: () => saveReminder(row, 'share') }) : null));
+}
+
+/** Reads the panel. Returns {due, showDays, repeat} or {error}. */
+function readWhen() {
+  const d = ui.remindDraft || {};
+  if (d.date && !isDateKey(d.date)) return { error: 'Pick a date.' };
+  if (d.time && !isClockTime(d.time)) return { error: 'Pick a time.' };
+  if (d.time && !d.date) return { error: 'Pick a date to go with the time.' };
+  let repeat = null;
+  if (String(d.every || '').trim() !== '') {
+    repeat = { every: Number(d.every), unit: d.unit };
+    if (validateRepeat(repeat).length) return { error: validateRepeat(repeat)[0] };
+  }
+  return { due: d.date ? { date: d.date, time: d.time || null } : null, showDays: Number.isInteger(d.showDays) ? d.showDays : DEFAULT_SHOW_DAYS, repeat };
+}
+
+const whereNow = row => {
+  const today = todayKey();
+  if (todoReady(row, today)) return '';
+  const d = showDate(row);
+  return ` It waits in Coming up and shows in To-dos ${d === addDays(today, 1) ? 'tomorrow' : 'on ' + dateLabel(d, state.zone)}.`;
+};
+
+async function saveWhen(row) {
+  const v = readWhen();
+  if (v.error) { ui.rowMsg[row.id] = { text: v.error, error: true }; announce(v.error); render(); return; }
+  const saved = await guarded(row.id, () => store.setTodo(row.id, v));
+  if (!saved) return;
+  ui.remindFor = null; ui.remindDraft = null;
+  const text = 'Saved.' + whereNow(saved);
+  ui.rowMsg[row.id] = { text };
+  announce(text);
+  await reload();
+}
+
+/**
+ * Makes the Calendar file for the chosen date and time, hands it over (a download, or the
+ * share sheet), then saves the panel on the to-do. The file goes first so the phone still
+ * treats it as part of the tap.
+ */
+async function saveReminder(row, how) {
+  const v = readWhen();
+  const bad = text => { ui.rowMsg[row.id] = { text, error: true }; announce(text); render(); };
+  if (v.error) return bad(v.error);
+  if (!v.due || !v.due.time) return bad('Pick a date and a time for the reminder.');
+  if (zonedTime(v.due.date, v.due.time, state.zone) <= now()) return bad('Pick a time that hasn’t passed yet.');
+  const prev = row.due && !validateDue(row.due).length ? row.due : null;
+  // A time the clocks skip moves forward; the to-do and the file then show the same real time.
+  const probe = buildIcs({ uid: 'x', title: row.name, date: v.due.date, time: v.due.time, zone: state.zone, now: now() });
+  const next = { date: probe.wallDate, time: probe.wallTime };
+  const sequence = prev ? (prev.seq || 0) + (prev.date === next.date && prev.time === next.time ? 0 : 1) : 0;
+  const alertMinutes = Number((ui.remindDraft || {}).alert) || 0;
+  const ics = buildIcs({ uid: `${row.id}@bead-board`, title: row.name, date: next.date, time: next.time, zone: state.zone, now: now(), sequence, alertMinutes });
+  const name = icsFileName(row.name);
+  const blob = new Blob([ics.text], { type: 'text/calendar;charset=utf-8' });
+  // The wording never promises an alert: it asks the user to check the event in Calendar.
+  const checkAlert = ' Then check the “Alert” line on the event in Calendar.';
+  let handed = `Open ${name} and tap “Add to Calendar”.` + checkAlert;
+  let made = true;
+  rememberAlert(row.id, alertMinutes);
+  if (how === 'share') {
+    try { await navigator.share({ files: [new File([blob], name, { type: 'text/calendar' })], title: row.name }); handed = 'Choose Calendar, or open the file and tap “Add to Calendar”.' + checkAlert; }
+    catch (e) { made = false; handed = e && e.name === 'AbortError' ? 'The Calendar file wasn’t shared, so there is no alert yet.' : 'Sharing didn’t work here. Use “Get Calendar file” instead.'; }
+  } else {
+    const url = URL.createObjectURL(blob);
+    const a = h('a', { href: url, download: name, hidden: true });
+    document.body.append(a); a.click();
+    setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 4000);
+  }
+  const saved = await guarded(row.id, () => store.setTodo(row.id, { ...v, due: next }));
+  if (!saved) return;
+  // A7: a receipt that repeats what the file holds: the to-do, its date and time, and the alert.
+  const text = (made ? `Calendar file created · ${row.name} · ${dueLabel(saved.due, state.zone)} · alert ${alertWords(alertInFile(ics.text) ?? alertMinutes)}. ` : `Due ${dueLabel(saved.due, state.zone)}. `)
+    + `${handed} Bead Board itself won’t alert you.` + whereNow(saved);
+  ui.remindDraft = null;
+  ui.rowMsg[row.id] = { text };
+  announce(text);
+  await reload();
+}
+
+async function clearReminder(row) {
+  if (!(await guarded(row.id, () => store.setTodo(row.id, { due: null })))) return;
+  ui.remindFor = null; ui.remindDraft = null;
+  ui.rowMsg[row.id] = { text: 'Date removed. If you added it to Calendar, delete it there too.' };
+  await reload();
+}
+
+/** "Tomorrow": out of the list until tomorrow, with an Undo. No count, no mark against it. */
+async function tomorrow(row) {
+  const res = await guarded(row.id, () => store.moveTomorrow(row.id));
+  if (!res) return;
+  const dateMoved = res.row.due && (!row.due || row.due.date !== res.row.due.date);
+  const text = `${row.name} moved to tomorrow.` + (dateMoved ? ' Its date is now tomorrow too.' + (res.row.due.time ? ' A Calendar reminder you added stays where it was.' : '') : '');
+  ui.moved = { rowId: row.id, moveId: res.move.id, text };
+  ui.todoMore = null; ui.remindFor = null; ui.remindDraft = null; ui.rowMsg[row.id] = null; ui.notice = '';
+  announce(text);
+  await reload();
+}
+
+async function undoTomorrow() {
+  const m = ui.moved;
+  ui.moved = null;
+  if (!m) return;
+  const back = await guarded(null, () => store.undoMove(m.rowId, m.moveId).then(r => r || false));
+  if (back === undefined) return;
+  ui.notice = back ? `${back.name} is back in today’s to-dos.` : 'That move can no longer be undone.';
+  announce(ui.notice);
+  await reload();
+}
+
+/** Send a to-do to someone as plain text with a link. One-way: nothing is synced back. */
+async function sendTask(row) {
+  const text = taskMessage(location.origin + location.pathname, row, state.zone);
+  let msg = '';
+  let shared = false;
+  if (typeof navigator.share === 'function' && !window.__bbNoShare) {
+    try { await navigator.share({ text }); shared = true; msg = 'Handed to the share sheet. Your to-do stays as it is; later changes aren’t shared.'; }
+    catch (e) { if (e && e.name === 'AbortError') return; }
+  }
+  if (!shared) {
+    try { await navigator.clipboard.writeText(text); msg = 'Copied. Paste it into a message. Your to-do stays as it is; later changes aren’t shared.'; }
+    catch { prompt('Copy this and send it:', text); }
+  }
+  if (msg) { ui.rowMsg[row.id] = { text: msg }; announce(msg); render(); }
+}
+
+// A task someone sent arrives in the link after "#". It is shown as plain text and added
+// only when Add is tapped.
+let incomingTask = null;
+function checkIncoming(text, fromLink) {
+  const res = readTaskLink(text);
+  if (!res) return false;
+  if (fromLink) { try { history.replaceState(null, '', location.pathname + location.search); } catch { /* keep going */ } }
+  if (!res.ok) {
+    ui.notice = 'That link doesn’t hold a task this app can read. Nothing was added.';
+    announce(ui.notice);
+    render();
+    return true;
+  }
+  // Something else is open: keep the task and ask as soon as it closes (review K3).
+  if (document.querySelector('dialog[open]')) { waitingTask = res.task; return true; }
+  askIncoming(res.task);
+  return true;
+}
+let waitingTask = null;
+function askIncoming(task) {
+  incomingTask = task;
+  $('incoming-name').textContent = task.title;
+  $('incoming-when').textContent = task.due ? `Due ${dueLabel(task.due, state.zone)}` : 'No date';
+  $('incoming').showModal();
+}
+/** Called whenever a dialog closes: ask about a task that arrived while it was open. */
+function askWaiting() {
+  if (!waitingTask || document.querySelector('dialog[open]')) return;
+  const task = waitingTask;
+  waitingTask = null;
+  askIncoming(task);
+}
+
+async function addIncoming() {
+  const task = incomingTask;
+  incomingTask = null;
+  $('incoming').close();
+  if (!task) return;
+  let row;
+  try { row = await store.addTodo(task.title, { due: task.due }); }
+  catch { ui.notice = store.closed ? 'A newer version is ready. Reloading…' : 'Not saved. Try again.'; render(); return; }
+  ui.view = 'focus';
+  await reload();
+  ui.notice = `Added: ${row.name}.` + (todoReady(row, todayKey()) ? '' : ' It’s in Coming up.');
+  announce(ui.notice);
+  render();
+}
+
+async function renameTodo(row) {
+  const name = prompt('Rename this to-do', row.name);
+  if (name === null || name.trim() === row.name) return;
+  if (!name.trim() || name.trim().length > MAX_TODO_TITLE) {
+    ui.rowMsg[row.id] = { text: `Give it a title of ${MAX_TODO_TITLE} characters or fewer.`, error: true };
+    render();
+    return;
+  }
+  if (!(await guarded(row.id, () => store.setTodo(row.id, { name })))) return;
+  ui.todoMore = null;
+  ui.rowMsg[row.id] = { text: 'Renamed.' + (row.due ? ' A Calendar reminder you already added keeps its old name.' : '') };
+  await reload();
+}
+
+let addingTodo = false;
+async function addTodo(e) {
+  e.preventDefault();
+  if (addingTodo) return;
+  const input = $('todo-title');
+  const err = $('todo-error');
+  err.textContent = '';
+  // A pasted task link (or a whole pasted message holding one) asks before adding.
+  if (checkIncoming(input.value, false)) { input.value = ''; return; }
+  const title = input.value.trim();
+  if (!title) { err.textContent = 'Type what needs doing first.'; input.focus(); return; }
+  addingTodo = true;
+  let row;
+  try { row = await store.addTodo(title); }
+  catch (ex) { err.textContent = ex.code === 'invalid' ? ex.message : store.closed ? 'A newer version is ready. Reloading…' : 'Not saved. Try again.'; return; }
+  finally { addingTodo = false; }
+  input.value = '';
+  ui.notice = '';
+  announce(`Added to your to-dos: ${row.name}.`);
+  await reload();
+}
+
+const BEADS_STAY = 'Your beads and history stay. Only this list gets shorter.';
+
+/**
+ * The Done list: finished to-dos, newest first, collapsed until opened. "Remove" and "Clear
+ * all done" only take entries off this list (a mark on the to-do); logs, beads, badges and
+ * history are not touched. "Bring back" puts a fresh copy on the to-do list.
+ */
+function doneSection(done = doneTodos(states, state.events)) {
+  if (!done.length) return [];
+  const shown = done.slice(0, 30);
+  const hide = async (ids, question, said) => {
+    if (!confirm(`${question}\n\n${BEADS_STAY}`)) return;
+    if ((await guarded(null, () => store.hideDone(ids))) === undefined) return;
+    ui.notice = said;
+    announce(said);
+    await reload();
+  };
+  const back = async row => {
+    const res = await guarded(null, () => store.bringBack(row.id));
+    if (!res) return;
+    ui.notice = res.already ? `${row.name} is already on your to-dos.` : `${row.name} is back on your to-dos. The finished one stays done, and your beads stay.`;
+    announce(ui.notice);
+    await reload();
+  };
+  return [
+    h('button', { class: 'group-toggle', type: 'button', id: 'todos-done-toggle', 'aria-expanded': String(!!ui.todosDoneOpen), 'aria-controls': 'todos-done-list',
+      onclick: () => { ui.todosDoneOpen = !ui.todosDoneOpen; render(); } }, h('span', { text: `Done to-dos (${done.length})` })),
+    h('div', { id: 'todos-done-list', hidden: !ui.todosDoneOpen }, shown.map(({ state: s, log }) =>
+      h('article', { class: 'row-card todo-done-row', 'data-todo-done': s.row.id, 'data-name': s.row.name },
+        h('p', { class: 'row-name', text: s.row.name }),
+        h('p', { class: 'row-progress done', text: log ? `Done ${instantLabel(log.atMs ?? Date.parse(log.at), state.zone)}` : 'Done' }),
+        h('div', { class: 'row-actions' },
+          // A repeating to-do has already scheduled its next one, so there is nothing to bring back.
+          s.row.repeat ? null : h('button', { class: 'btn btn-light', type: 'button', 'data-action': 'bring-back', 'aria-label': `Bring back ${s.row.name}`, text: 'Bring back', onclick: () => back(s.row) }),
+          h('button', { class: 'btn btn-light', type: 'button', 'data-action': 'history', text: 'History', onclick: () => openHistory(s.row) }),
+          h('button', { class: 'btn btn-light', type: 'button', 'data-action': 'done-remove', 'aria-label': `Remove ${s.row.name} from the Done list`, text: 'Remove',
+            onclick: () => hide([s.row.id], `Remove “${s.row.name}” from the Done list?`, `${s.row.name} removed from the Done list. Your beads stay.`) })))),
+      done.length > shown.length ? h('p', { class: 'muted small', text: `Showing the newest ${shown.length} of ${done.length}.` }) : null,
+      h('div', { class: 'row-actions' }, h('button', { class: 'btn btn-light', type: 'button', id: 'todos-done-clear', text: 'Clear all done',
+        onclick: () => hide(done.map(d => d.state.row.id), `Clear all ${done.length} done ${done.length === 1 ? 'to-do' : 'to-dos'} from this list?`, 'Done list cleared. Your beads stay.') }))),
+  ];
+}
+
+// ---------- corrections on a row ----------
+const PERIOD_NOW = { day: ' today', week: ' this week', month: ' this month', quarter: ' this quarter', once: '' };
+
+/**
+ * "Remove last log" and "Reset to zero" for the row's current period. The confirm states the
+ * change ("Push-ups today: 35 → 30 reps"). Nothing is deleted: the store records a reversal
+ * for each log, so History shows it and the rewards follow.
+ */
+async function correctRow(st, kind) {
+  const row = st.row, rule = st.rule;
+  if (!st.started) return;
+  const logs = liveLogs(state.events, row.id, st.rev.revision, st.period.key).sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
+  if (!logs.length) return;
+  const last = logs[logs.length - 1];
+  const after = kind === 'reset' ? 0 : st.total - last.amount;
+  const what = `${row.name}${PERIOD_NOW[rule.period]}: ${st.total} → ${after} ${st.items ? 'done' : unitWord(rule.unit, after)}`;
+  const lastText = last.item !== undefined ? `the tick on ${itemNameOf(last, row)}` : last.unit === 'days' ? 'the day counted' : `+${last.amount} ${unitWord(last.unit, last.amount)}`;
+  const text = kind === 'reset'
+    ? `Reset to zero?\n\n${what}\n\nThis takes back ${logs.length} ${logs.length === 1 ? 'log' : 'logs'} from this period only. Earlier periods are not touched, and History keeps a record.`
+    : `Remove the last log?\n\n${what}\n\nThis takes back ${lastText} from ${instantLabel(last.atMs ?? Date.parse(last.at), state.zone)}. History keeps a record.`;
+  if (!confirm(text)) return;
+  const res = await guarded(row.id, () => store.correct(row.id, { actionId: newId(), kind, expectedTotal: st.total, expectedLast: last.id, expectedLogs: logs.length }));
+  if (!res) return;
+  ui.moreFor = null;
+  ui.notice = '';
+  if (res.status === 'committed') {
+    const said = `${kind === 'reset' ? 'Reset' : 'Removed'}. ${row.name}${PERIOD_NOW[rule.period]}: ${progressText(res.after, rule)}.`;
+    ui.rowMsg[row.id] = { text: said };
+    announce(said);
+  } else {
+    ui.rowMsg[row.id] = { text: res.reason || 'Nothing was changed.', error: true };
+    announce(ui.rowMsg[row.id].text);
+  }
+  await reload();
+}
+
+/** The To-dos group on the Board: open to-dos, Coming up, then the finished ones (kept for their history). */
+function boardTodos() {
+  const today = todayKey();
+  const open = readyTodos(states, today);
+  const coming = comingUp(states, today);
+  const done = doneTodos(states, state.events);
+  if (!open.length && !coming.length && !done.length) return null;
+  const isOpen = !(state.kv.collapsed || {})[TODOS_LABEL];
+  const body = h('div', { id: 'cat-todos', hidden: !isOpen }, open.map(s => todoCard(s, false)),
+    !open.length && !coming.length ? h('p', { class: 'muted', text: 'No open to-dos. Add one from Focus.' }) : null,
+    coming.length ? h('h3', { id: 'board-coming-title', text: `${COMING_LABEL} (${coming.length})` }) : null,
+    coming.map(s => todoCard(s, true)));
+  body.append(...doneSection(done));
+  return h('section', { class: 'category', 'data-category': TODOS_LABEL },
+    h('button', { class: 'group-toggle', type: 'button', 'aria-expanded': String(isOpen), 'aria-controls': 'cat-todos', 'data-category': TODOS_LABEL,
+      onclick: () => toggleCategory(TODOS_LABEL) }, h('span', { text: `${TODOS_LABEL} (${open.length + coming.length})` })),
+    body);
+}
+
+// ---------- starter packs ----------
+// A pack is a list of suggestions. The preview shows every row, to-do and routine with a
+// tick box; nothing is added until "Add" is tapped, and names already on the board are
+// flagged and left alone. What is added is ordinary rows, to-dos and routines.
+let packView = null; // null = the list of packs; else {pack, level, ticked:Set, dates:{}}
+const itemKey = it => `${it.kind}:${it.name}`;
+
+function openPacks() {
+  packView = null;
+  renderPacks();
+  if (!$('packs').open) $('packs').showModal();
+}
+
+function choosePack(pack) {
+  const have = onBoard(state.rows, state.events, state.kv.routines);
+  packView = { pack, level: DEFAULT_LEVEL, dates: {}, ticked: new Set(pack.items.filter(it => it.on && !isOnBoard(it, have) && !hasSeparate(it, have)).map(itemKey)) };
+  renderPacks();
+}
+
+/** What "Add" would add right now: {sel, counts, have}. */
+function packPlan() {
+  const v = packView;
+  const have = onBoard(state.rows, state.events, state.kv.routines);
+  const sel = packSelection(v.pack, v.level, v.ticked, v.dates, have);
+  // A routine needs at least one of its rows on the board (already there, or ticked now).
+  const coming = new Set([...have.rows.keys(), ...sel.rows.map(r => r.name.toLowerCase())]);
+  const steps = it => it.rowNames.filter(n => coming.has(n.toLowerCase())).length;
+  sel.routines = sel.routines.filter(r => steps(r) > 0);
+  return { sel, have, steps };
+}
+
+const countWords = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+function planWords(sel) {
+  const parts = [];
+  if (sel.rows.length) parts.push(countWords(sel.rows.length, 'row', 'rows'));
+  if (sel.todos.length) parts.push(countWords(sel.todos.length, 'to-do', 'to-dos'));
+  if (sel.routines.length) parts.push(countWords(sel.routines.length, 'routine', 'routines'));
+  return parts.length > 1 ? parts.slice(0, -1).join(', ') + ' and ' + parts[parts.length - 1] : parts[0] || '';
+}
+
+function renderPacks() {
+  const body = $('packs-body');
+  $('packs-error').textContent = '';
+  if (!packView) {
+    $('packs-title').textContent = 'Starter packs';
+    $('packs-about').textContent = 'Pick a pack to see what’s in it. Nothing is added until you choose and tap Add.';
+    $('packs-back').hidden = true;
+    $('packs-add').hidden = true;
+    body.replaceChildren(...PACKS.map(p => h('button', { class: 'pick', type: 'button', 'data-pack': p.key, onclick: () => choosePack(p) },
+      h('span', { text: p.name }), h('small', { text: p.about }))));
+    return;
+  }
+  const v = packView;
+  const { sel, have, steps } = packPlan();
+  const today = todayKey();
+  $('packs-title').textContent = v.pack.name;
+  $('packs-about').textContent = `${v.pack.about} Tick what you want. You can change or remove anything afterwards.`;
+  $('packs-back').hidden = false;
+  const kids = [];
+  if (v.pack.levels) {
+    const level = h('select', { id: 'pack-level' }, LEVELS.map(([k, t]) => h('option', { value: k, text: t, selected: k === v.level })));
+    level.addEventListener('change', () => { v.level = level.value; renderPacks(); });
+    kids.push(h('label', { for: 'pack-level', text: 'Level (sets the starting numbers)' }), level);
+  }
+  const kinds = new Set(v.pack.items.map(it => it.kind));
+  const heading = { row: 'Rows', todo: 'To-dos (each comes back after it’s done)', routine: 'Routines' };
+  let lastKind = null;
+  for (const it of v.pack.items) {
+    if (kinds.size > 1 && it.kind !== lastKind) kids.push(h('h3', { text: heading[it.kind] }));
+    lastKind = it.kind;
+    const k = itemKey(it);
+    const exists = isOnBoard(it, have);
+    const nSteps = it.kind === 'routine' ? steps(it) : 0;
+    const blocked = it.kind === 'routine' && !exists && nSteps === 0;
+    const box = h('input', { type: 'checkbox', 'data-tick': k, checked: v.ticked.has(k) && !exists && !blocked, disabled: exists || blocked });
+    box.addEventListener('change', () => { if (box.checked) v.ticked.add(k); else v.ticked.delete(k); renderPacks(); });
+    const line = exists ? 'Already on your board' : blocked ? 'Tick at least one of its rows first'
+      : itemLine(it, v.level, nSteps) + (hasSeparate(it, have) ? ' · You already have these as separate rows.' : '');
+    const item = h('div', { class: 'pack-item', 'data-item': k, 'data-have': exists ? 'true' : null },
+      h('label', { class: 'check' }, box, h('span', { class: 'pack-text' }, h('strong', { text: it.name }), h('small', { 'data-line': '', text: line }))));
+    if (it.kind === 'todo' && it.askDate && v.ticked.has(k) && !exists) {
+      const id = 'pack-date-' + v.pack.items.indexOf(it);
+      const date = h('input', { type: 'date', id, 'data-date': it.name, value: v.dates[it.name] || '', min: today });
+      const set = () => { v.dates[it.name] = date.value; };
+      date.addEventListener('input', set); date.addEventListener('change', set);
+      item.append(h('div', { class: 'pack-date' }, h('label', { for: id, text: 'Next date (optional)' }), date));
+    }
+    kids.push(item);
+  }
+  if (kinds.has('todo')) kids.push(h('p', { class: 'muted small', text: 'With a date, a to-do waits in Coming up. Without one, it goes straight into To-dos.' }));
+  body.replaceChildren(...kids);
+  const words = planWords(sel);
+  $('packs-add').hidden = false;
+  $('packs-add').disabled = !words;
+  $('packs-add').textContent = words ? `Add ${words}` : 'Nothing to add';
+}
+
+let packSaving = false;
+async function addPackNow() {
+  const v = packView;
+  // One save per tap: a second tap while the first is saving does nothing (review L2).
+  if (!v || packSaving) return;
+  const { sel } = packPlan();
+  for (const t of sel.todos) if (t.due && !isDateKey(t.due.date)) { $('packs-error').textContent = `Pick a date for ${t.name}, or clear it.`; return; }
+  if (!planWords(sel)) return;
+  let res;
+  packSaving = true;
+  $('packs-add').disabled = true;
+  try { res = await store.addPack(sel); }
+  catch (err) { $('packs-add').disabled = false; $('packs-error').textContent = store.closed ? 'A newer version is ready. Reloading…' : err.code === 'invalid' ? err.message : 'Not saved. Try again.'; return; }
+  finally { packSaving = false; }
+  $('packs').close();
+  packView = null;
+  const added = planWords({ rows: res.rows, todos: res.todos, routines: res.routines });
+  ui.notice = (added ? `Added from ${v.pack.name}: ${added}.` : 'Nothing was added.')
+    + (res.skipped.length ? ` Left alone, already on your board: ${res.skipped.join(', ')}.` : '')
+    // A routine whose rows aren't on the board, and routines added while the Routines
+    // feature is switched off, each get their own plain line (review N1).
+    + ((res.noRows || []).length ? ` Not added, because none of its rows are on your board: ${res.noRows.join(', ')}.` : '')
+    + (fun('routines') ? '' : routinesOffNote(res.routines.length))
+    + (added ? ' Change or remove any of them whenever you like.' : '');
+  announce(ui.notice);
+  await reload();
+}
+
+// ---------- preview copy: a sample board ----------
+/**
+ * Fills the preview copy with a made-up board, so the look can be seen full of life. Only
+ * the preview channel shows the button. The board that was there is kept as a saved board,
+ * like any restore.
+ */
+async function loadSample() {
+  if (!IS_PREVIEW) return;
+  if (state.rows.length && !confirm('Replace this preview board with the sample board? The current one is kept as a saved board in Settings.')) return;
+  const data = buildSample(now(), state.zone);
+  try { await store.restoreData(data, { reason: 'before-restore' }); }
+  catch { ui.notice = 'The sample board could not be loaded. Nothing was changed.'; render(); return; }
+  ui.view = 'focus'; ui.moreFor = null; ui.exactFor = null; ui.rowMsg = {};
+  await reload();
+  ui.notice = 'Sample board loaded. It is made-up data for trying the look.';
+  render();
+}
+
+// ---------- M3.6: look, quick log, routines ----------
+// The look. "Cozy" is the app's main look (an evening room in dark mode, soft lilac in light
+// mode); the earlier board looks stay selectable. `data-mode` is the light or dark actually
+// in use, worked out here once so the styles don't have to repeat every rule three times.
+const OLD_LOOKS = ['plain', 'wood', 'slate', 'pastel'];
+const lookOf = s => (OLD_LOOKS.includes(s.look) ? s.look : 'cozy');
+const darkQuery = window.matchMedia ? matchMedia('(prefers-color-scheme: dark)') : null;
+function applyLook() {
+  const s = settingsOf();
+  const root = document.documentElement;
+  if (s.theme === 'light' || s.theme === 'dark') root.dataset.theme = s.theme; else delete root.dataset.theme;
+  const look = lookOf(s);
+  if (look === 'plain') delete root.dataset.look; else root.dataset.look = look;
+  const dark = s.theme === 'dark' || (s.theme !== 'light' && !!darkQuery && darkQuery.matches);
+  root.dataset.mode = dark ? 'dark' : 'light';
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.content = look === 'cozy' ? (dark ? '#1b1442' : '#b9a0ec') : '#0a5279';
+}
+const isCozy = () => document.documentElement.dataset.look === 'cozy';
+
+/** The heading for the cozy look: the screen's own title and a line under it. */
+function renderHead(showSetup) {
+  const cozy = isCozy() && !showSetup;
+  const t = now();
+  let title = APP_TITLE, sub = '';
+  if (cozy) {
+    if (ui.view === 'focus') {
+      const p = partsIn(t, state.zone);
+      const part = p.H < 12 ? 'morning' : p.H < 17 ? 'afternoon' : 'evening';
+      const day = new Intl.DateTimeFormat('en-US', { timeZone: state.zone, weekday: 'long' }).format(t);
+      const md = new Intl.DateTimeFormat('en-US', { timeZone: state.zone, month: 'short', day: 'numeric' }).format(t);
+      title = FOCUS_FILTERS[ui.focus.filter] || 'Ready now';
+      sub = `${day} ${part}, ${md}`;
+    } else if (ui.view === 'board') {
+      const groups = groupRows(state.rows);
+      const n = groups.reduce((a, g) => a + g.subgroups.reduce((b, s) => b + s.rows.length, 0), 0);
+      title = 'Board';
+      sub = `${n} ${n === 1 ? 'row' : 'rows'} in ${groups.length} ${groups.length === 1 ? 'group' : 'groups'}`;
+    } else {
+      const today = localDate(t, state.zone), week = ui.reviewWeek || weekStartOf(today);
+      title = week === weekStartOf(today) ? 'Your week' : 'An earlier week';
+      sub = `${dateLabel(week, state.zone)} – ${dateLabel(addDays(week, 6), state.zone)}`;
+    }
+  }
+  $('app-title').textContent = title;
+  $('head-sub').hidden = !sub;
+  $('head-sub').textContent = sub;
+  // The moon shows today's three at a glance.
+  const th = rewards && rewards.three;
+  const moon = cozy && ui.view === 'focus' && fun('three') && th && th.ids.length;
+  $('moon').hidden = !moon;
+  if (moon) {
+    $('moon').replaceChildren(`${th.done.length} of ${th.ids.length}`, h('br'), 'today');
+    $('moon').setAttribute('aria-label', `Today’s three: ${th.done.length} of ${th.ids.length} done`);
+  }
+}
+
+// Extras that only earn their space once a board has a few rows.
+const EXTRAS_FROM = 3;
+const rowsOnBoard = () => state.rows.filter(r => !r.archived && !r.todo).length;
+
+function renderQuick() {
+  const box = $('quick');
+  const ids = fun('quick') && rowsOnBoard() >= EXTRAS_FROM ? mostUsed(state.rows, state.events, localDate(now(), state.zone)) : [];
+  if (!ids.length) { box.hidden = true; box.replaceChildren(); return; }
+  box.hidden = false;
+  box.replaceChildren(h('h2', { text: 'Quick log' }), ...ids.map(id => {
+    const st = stateOf(id);
+    const label = !st.ready ? `${st.row.name} ✓` : st.items ? `${st.row.name}: ${st.nextItem.name}` : `${st.row.name} ${presetLabel(st.preset, st.rule.unit)}`;
+    return h('button', { class: 'btn btn-light', type: 'button', 'data-quick': id, disabled: !st.ready, text: label, onclick: () => logAmount(st, st.preset) });
+  }));
+}
+
+function renderRoutinePanel() {
+  // The Routines button shows once there is a routine, or enough rows to make one worth it.
+  $('routines-bar').hidden = !fun('routines') || !!ui.routineRun || !((state.kv.routines || []).length || rowsOnBoard() >= EXTRAS_FROM);
+  const box = $('routine-panel');
+  const run = ui.routineRun;
+  const routine = run && (state.kv.routines || []).find(r => r.id === run.id);
+  if (!fun('routines') || !routine) { box.hidden = true; box.replaceChildren(); if (run && !routine) ui.routineRun = null; return; }
+  const prog = routineProgress(routine, states, run.skipped);
+  const idx = prog.current ? prog.steps.indexOf(prog.current) + 1 : prog.steps.length;
+  box.hidden = false;
+  box.className = 'routine';
+  // A1: only real elements go in (replaceChildren would print an empty slot as the word "null").
+  box.replaceChildren(...[
+    h('h2', { id: 'routine-title', text: prog.finished ? `${routine.name}: all done!` : `${routine.name} · step ${idx} of ${prog.steps.length}` }),
+    h('ol', {}, prog.steps.map(s => h('li', {
+      class: s.done ? 'done' : prog.current && s.id === prog.current.id ? 'current' : '', 'data-step': s.id,
+      text: `${s.done ? '✓ ' : s.skipped ? '↷ ' : prog.current && s.id === prog.current.id ? '→ ' : ''}${s.name}`,
+    }))),
+    prog.current ? h('div', { id: 'routine-current' }, rowCard(prog.current.state, null)) : null,
+    h('div', { class: 'row-actions' },
+      prog.current ? h('button', { class: 'btn btn-light', type: 'button', id: 'routine-skip', text: 'Skip this step', onclick: () => { run.skipped.push(prog.current.id); render(); } }) : null,
+      h('button', { class: 'btn btn-light', type: 'button', id: 'routine-end', text: prog.finished ? 'Close routine' : 'End routine', onclick: () => { ui.routineRun = null; render(); } })),
+  ].filter(Boolean));
+  // A4: a routine that was just started is brought into view.
+  if (run.justStarted) { run.justStarted = false; box.scrollIntoView({ block: 'start', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' }); }
+  if (prog.finished && !run.celebrated) { run.celebrated = true; bigCelebration(`${routine.name} done. Nice work!`); }
+}
+
+function openRoutines() {
+  const list = state.kv.routines || [];
+  const items = list.length ? list.map(r => h('div', { class: 'routine-row', 'data-routine': r.id },
+    h('span', { text: `${r.name} (${r.rowIds.length} ${r.rowIds.length === 1 ? 'row' : 'rows'})` }),
+    h('button', { class: 'btn', type: 'button', 'data-action': 'start', text: 'Start', onclick: () => { ui.routineRun = { id: r.id, skipped: [], justStarted: true }; ui.view = 'focus'; $('routines').close(); render(); } }),
+    h('button', { class: 'btn btn-light', type: 'button', 'data-action': 'edit', text: 'Edit', onclick: () => editRoutine(r) })))
+    : [h('p', { class: 'muted', text: 'No routines yet.' })];
+  $('routines-list').replaceChildren(...items);
+  if (!$('routines').open) $('routines').showModal();
+}
+
+let routineDraft = null;
+function editRoutine(routine) {
+  const active = boardOrder(state.rows); // board order, active rows only
+  const chosen = routine ? routine.rowIds.filter(id => active.some(r => r.id === id)) : [];
+  const rest = active.filter(r => !chosen.includes(r.id)).map(r => r.id);
+  routineDraft = { id: routine ? routine.id : newId(), isNew: !routine, order: [...chosen, ...rest], picked: new Set(chosen) };
+  $('routine-edit-title').textContent = routine ? `Edit ${routine.name}` : 'New routine';
+  $('routine-name').value = routine ? routine.name : '';
+  $('routine-error').textContent = '';
+  $('routine-delete').hidden = !routine;
+  renderRoutineRows();
+  $('routine-edit').showModal();
+}
+
+function renderRoutineRows() {
+  const d = routineDraft;
+  $('routine-rows').replaceChildren(...d.order.map((id, i) => {
+    const row = rowById(id);
+    const box = h('input', { type: 'checkbox', checked: d.picked.has(id), 'aria-label': `Include ${row.name}`, 'data-pick-row': id });
+    box.addEventListener('change', () => { if (box.checked) d.picked.add(id); else d.picked.delete(id); });
+    const mv = dir => () => { const j = i + dir; if (j < 0 || j >= d.order.length) return; [d.order[i], d.order[j]] = [d.order[j], d.order[i]]; renderRoutineRows(); };
+    return h('div', { class: 'routine-row', 'data-row-id': id }, box, h('span', { text: row.name }),
+      h('button', { class: 'btn btn-light', type: 'button', 'aria-label': `Move ${row.name} up`, text: '↑', disabled: i === 0, onclick: mv(-1) }),
+      h('button', { class: 'btn btn-light', type: 'button', 'aria-label': `Move ${row.name} down`, text: '↓', disabled: i === d.order.length - 1, onclick: mv(1) }));
+  }));
+}
+
+async function saveRoutine(e) {
+  e.preventDefault();
+  const d = routineDraft;
+  const name = $('routine-name').value.trim();
+  const rowIds = d.order.filter(id => d.picked.has(id));
+  if (!name) { $('routine-error').textContent = 'Give the routine a name.'; return; }
+  if (!rowIds.length) { $('routine-error').textContent = 'Tick at least one row.'; return; }
+  const list = [...(state.kv.routines || [])];
+  const item = { id: d.id, name, rowIds };
+  const i = list.findIndex(r => r.id === d.id);
+  if (i >= 0) list[i] = item; else list.push(item);
+  try { await store.saveRoutines(list); } catch (err) { $('routine-error').textContent = store.closed ? 'A newer version is ready. Reloading…' : 'Not saved. Try again.'; return; }
+  $('routine-edit').close();
+  await reload();
+  openRoutines();
+}
+
+async function deleteRoutine() {
+  const d = routineDraft;
+  if (!confirm('Delete this routine? Its rows and logs are not affected.')) return;
+  const list = (state.kv.routines || []).filter(r => r.id !== d.id);
+  try { await store.saveRoutines(list); } catch { $('routine-error').textContent = 'Not saved. Try again.'; return; }
+  if (ui.routineRun && ui.routineRun.id === d.id) ui.routineRun = null;
+  $('routine-edit').close();
+  await reload();
+  openRoutines();
+}
+
+// ---------- M3.6: rest timer (uses the real elapsed time, not the board clock) ----------
+const rest = { timer: null, end: 0 };
+function startRest() {
+  const s = settingsOf();
+  if (!s.rest || !s.rest.on) return;
+  const secs = Number(s.rest.seconds) || 60;
+  rest.end = performance.now() + secs * 1000;
+  clearInterval(rest.timer);
+  $('rest-bar').hidden = false;
+  $('rest-bar').dataset.state = 'running';
+  const tick = () => {
+    const left = Math.max(0, Math.ceil((rest.end - performance.now()) / 1000));
+    if (left > 0) { $('rest-text').textContent = `Rest ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}`; return; }
+    clearInterval(rest.timer);
+    $('rest-text').textContent = 'Rest over. Next set!';
+    $('rest-bar').dataset.state = 'done';
+    feedback('goal');
+    rest.timer = setTimeout(stopRest, 4000);
+  };
+  tick();
+  rest.timer = setInterval(tick, 250);
+}
+function stopRest() { clearInterval(rest.timer); clearTimeout(rest.timer); $('rest-bar').hidden = true; delete $('rest-bar').dataset.state; }
+
+// ---------- M3.6: notes ----------
+let noteTarget = null;
+function openNote(eventId) {
+  const ev = state.events.find(e => e.id === eventId && e.type === 'log');
+  if (!ev) return;
+  const row = rowById(ev.rowId);
+  noteTarget = eventId;
+  $('note-for').textContent = `${row ? row.name : ''}: ${ev.unit === 'days' ? 'counted a day' : `+${ev.amount} ${unitWord(ev.unit, ev.amount)}`}, ${instantLabel(ev.atMs ?? Date.parse(ev.at), state.zone)}`;
+  $('note-text').value = ev.note || '';
+  $('note-text').maxLength = MAX_NOTE;
+  $('note-dialog').showModal();
+}
+async function saveNote(e) {
+  e.preventDefault();
+  const id = noteTarget;
+  const text = $('note-text').value;
+  $('note-dialog').close();
+  if ((await guarded(null, () => store.setNote(id, text))) === undefined) return;
+  await reload();
+  ui.notice = text.trim() ? 'Note saved.' : 'Note removed.';
+  render();
+  if ($('history').open && historyRow) openHistory(historyRow);
+}
+
+/** The daily-bonus message, worded for how many picks there were (a small board has fewer than three). */
+function bonusNote(picks) {
+  const what = picks >= 3 ? 'Today’s three are all logged' : picks === 2 ? 'both of today’s picks are logged' : 'today’s pick is logged';
+  return `Daily bonus earned: ${what}. A bonus bead went into your jar.`;
+}
+
+// The colour of each bead style's dot in Review (the seasonal ones included).
+const STYLE_DOTS = { classic: 'var(--accent)', sunrise: '#d4622a', ocean: '#127a88', forest: '#2f6e2d', galaxy: '#6a46b8', winter: '#4f86c6', spring: '#4f9a54', summer: '#d79a1f', autumn: '#b4542a' };
+
+/** A2: a bead style's name, with how to get it while it is locked (a bead count, or its season). */
+function styleLabel(s) {
+  if (s.unlocked) return s.name;
+  if (Number.isFinite(s.need)) return `${s.name} · at ${s.need} beads`;
+  return s.season ? `${s.name} · log in ${s.season}` : s.name;
+}
+
+/**
+ * In the compact look a message (a reward, "Added…") shows in one fixed place over the top of
+ * the page for a few seconds, so it never pushes the rows and their buttons down. Taps pass
+ * through it. The other looks keep the message in the page.
+ */
+function noticeToast() {
+  const n = $('notice');
+  clearTimeout(noticeToast.timer);
+  if (!isCozy() || !ui.notice) { n.classList.remove('toast-gone'); ui.noticeShown = ui.notice || ''; return; }
+  if (ui.noticeShown !== ui.notice) { ui.noticeShown = ui.notice; ui.noticeUntil = performance.now() + Math.min(12000, 5000 + ui.notice.length * 40); }
+  const left = ui.noticeUntil - performance.now();
+  n.classList.toggle('toast-gone', left <= 0);
+  if (left > 0) noticeToast.timer = setTimeout(noticeToast, left + 30);
+}
+
+function renderThree() {
+  const box = $('three');
+  const th = rewards && rewards.three;
+  if (!fun('three') || !th || !th.ids.length || rowsOnBoard() < EXTRAS_FROM) { box.hidden = true; box.replaceChildren(); return; }
+  const names = th.ids.map(id => rowById(id)).filter(Boolean);
+  if (!names.length) { box.hidden = true; return; }
+  box.hidden = false;
+  box.replaceChildren(
+    h('h2', { text: 'Today’s three' }),
+    h('ul', {}, names.map(r => {
+      const done = th.done.includes(r.id);
+      // "Logged today" earns the bonus; a tick is kept for a goal that is really reached.
+      const st = stateOf(r.id);
+      const reached = !!(st && st.reached);
+      const mark = !done ? '○' : reached ? '✓' : '●';
+      const tail = !done ? '' : reached ? ' · goal reached' : st ? ` · logged today (${st.total} of ${st.goal})` : ' · logged today';
+      // Each pick that can still be logged carries its own button, so the list is not just a notice.
+      const act = !done && st && st.ready ? h('button', { class: 'btn btn-light pick-log', type: 'button', 'data-action': 'pick-log', 'aria-label': `Log ${r.name}`,
+        text: st.items ? `Tick ${st.nextItem.name}` : presetLabel(st.preset, st.rule.unit), onclick: () => logAmount(st, st.preset) }) : null;
+      return h('li', { class: done ? 'done' : '', 'data-pick': r.id, 'data-done': String(done), 'data-reached': String(reached) },
+        h('span', { class: 'pick-name', text: `${mark} ${r.name}${tail}` }), act);
+    })),
+    h('p', { class: 'muted small', id: 'three-status', text: th.complete ? `Daily bonus earned · ${names.length} of ${names.length} logged today. Bonus bead added to your jar ✓` : `Log each of these today for a bonus bead (${th.done.length} of ${names.length} logged).` }));
+}
+
+function jarSvg(count, size = 1) {
+  const w = 70 * size, hgt = 90 * size;
+  const fillH = Math.round((count / JAR_SIZE) * 62 * size);
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('width', w); svg.setAttribute('height', hgt); svg.setAttribute('viewBox', `0 0 ${w} ${hgt}`);
+  svg.setAttribute('aria-hidden', 'true');
+  const el = (tag, attrs) => { const e = document.createElementNS(ns, tag); for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v); return e; };
+  svg.append(
+    el('rect', { x: 18 * size, y: 4 * size, width: 34 * size, height: 10 * size, rx: 3 * size, fill: 'var(--muted)' }),
+    el('rect', { x: 8 * size, y: 14 * size, width: 54 * size, height: 72 * size, rx: 12 * size, fill: 'var(--bead-empty)', stroke: 'var(--bead-color)', 'stroke-width': 3 }),
+    el('rect', { x: 12 * size, y: (82 * size) - fillH, width: 46 * size, height: fillH, rx: 8 * size, fill: 'var(--bead-color)', 'data-fill': String(count) }));
+  return svg;
+}
+
+function renderRewards() {
+  const box = $('rewards');
+  box.replaceChildren();
+  const today = localDate(now(), state.zone);
+  const weeks = (fun('weeks') || fun('badges') || fun('recap')) ? weeksOnTrack(state.rows, state.events, today, state.zone) : null;
+  const full = computeRewards(state, today, state.zone, weeks);
+  if (fun('recap')) {
+    box.append(h('div', { class: 'reward-block' },
+      h('button', { class: 'btn', type: 'button', id: 'recap-share', text: 'Share this week’s recap', onclick: () => shareRecap(weeks, full) })));
+  }
+  if (fun('jar')) {
+    const shelf = h('div', { class: 'shelf', id: 'shelf' });
+    for (let i = 0; i < Math.min(full.jars, 12); i++) shelf.append(jarSvg(JAR_SIZE, 0.35));
+    if (full.jars > 12) shelf.append(h('span', { class: 'muted', text: `+${full.jars - 12}` }));
+    box.append(h('section', { class: 'reward-block', id: 'jar', 'data-beads': String(full.beads) },
+      h('h3', { text: 'Bead jar' }),
+      h('div', { class: 'jar-row' }, h('div', { class: 'jar' }, jarSvg(full.inJar)),
+        h('div', {},
+          h('p', { id: 'jar-text', text: `${full.inJar} of ${JAR_SIZE} beads in this jar` }),
+          h('p', { class: 'muted small', id: 'jar-total', text: `${full.beads} beads in all · ${full.jars} full ${full.jars === 1 ? 'jar' : 'jars'} on the shelf` + (full.bonus ? ` · ${full.bonus} bonus` : '') }))),
+      full.jars ? shelf : null));
+  }
+  if (fun('weeks') && weeks) {
+    const tw = weeks.thisWeek;
+    box.append(h('section', { class: 'reward-block', id: 'weeks', 'data-total': String(weeks.total) },
+      h('h3', { text: `Weeks on track: ${weeks.total}` }),
+      tw && tw.n ? h('p', { id: 'weeks-now', text: `This week so far: ${tw.hits} of ${tw.n} weekly goals on track.` }) : null,
+      h('p', { class: 'muted small', text: 'A week counts when most goals are hit. Daily goals need 4 good days, so rest days are fine. Rest weeks and missed weeks never reset the count.' })));
+  }
+  if (fun('styles')) {
+    const cur = activeStyle(settingsOf(), full);
+    box.append(h('section', { class: 'reward-block', id: 'styles' },
+      h('h3', { text: 'Bead styles' }),
+      h('div', { class: 'styles' }, full.styles.map(s => h('button', {
+        class: 'style-btn', type: 'button', 'data-style': s.key, disabled: !s.unlocked, 'aria-pressed': String(cur === s.key),
+        onclick: () => chooseStyle(s.key),
+      }, h('span', { class: 'style-dot', style: `background:${STYLE_DOTS[s.key] || 'var(--accent)'}` }),
+        h('span', { text: styleLabel(s) }))))));
+  }
+  if (fun('badges')) {
+    box.append(h('section', { class: 'reward-block', id: 'badges' },
+      h('h3', { text: `Badges · ${full.badges.filter(b => b.earned).length} of ${full.badges.length}` }),
+      h('div', { class: 'badges' }, full.badges.map(b => h('div', { class: 'badge ' + (b.earned ? 'earned' : 'locked'), 'data-badge': b.key, 'data-earned': String(b.earned) },
+        h('strong', { text: (b.earned ? '★ ' : '☆ ') + b.name }), h('small', { text: b.desc }))))));
+  }
+}
+
+async function chooseStyle(key) {
+  const settings = { ...settingsOf(), beadStyle: key };
+  if ((await guarded(null, () => store.setKv('settings', settings).then(() => true))) === undefined) return;
+  await reload();
+}
+
+// ---------- weekly recap card (drawn on a canvas) ----------
+function drawRecap(weeks, full) {
+  const c = document.createElement('canvas');
+  c.width = 1080; c.height = 1350;
+  const g = c.getContext('2d');
+  const today = localDate(now(), state.zone);
+  const week = ui.reviewWeek || weekStartOf(today);
+  const items = weekReview(state.rows, state.events, week, today, state.zone).slice(0, 8);
+  const accent = getComputedStyle(document.documentElement).getPropertyValue('--bead-color').trim() || '#0a5279';
+  g.fillStyle = '#f6f1e8'; g.fillRect(0, 0, 1080, 1350);
+  g.fillStyle = accent; g.fillRect(0, 0, 1080, 190);
+  g.fillStyle = '#ffffff'; g.font = 'bold 72px system-ui, sans-serif'; g.fillText('Bead Board', 60, 110);
+  g.font = '38px system-ui, sans-serif'; g.fillText(`Week of ${dateLabel(week, state.zone)}`, 60, 165);
+  let y = 270;
+  g.textBaseline = 'alphabetic';
+  for (const it of items) {
+    g.fillStyle = '#1d1d1b'; g.font = 'bold 40px system-ui, sans-serif'; g.fillText(it.row.name.slice(0, 28), 60, y);
+    g.fillStyle = '#5d5850'; g.font = '32px system-ui, sans-serif'; g.fillText(it.headline.slice(0, 56), 60, y + 44);
+    it.strip.forEach((d, i) => {
+      g.beginPath(); g.arc(700 + i * 48, y - 12, 17, 0, Math.PI * 2);
+      g.fillStyle = d.reached || (d.reached === null && d.amount > 0) ? accent : '#ffffff'; g.fill();
+      g.lineWidth = 3; g.strokeStyle = accent; g.stroke();
+    });
+    y += 120;
+  }
+  g.fillStyle = '#1d1d1b'; g.font = 'bold 40px system-ui, sans-serif';
+  const foot = [];
+  if (fun('jar')) foot.push(`${full.beads} beads in the jar`);
+  if (fun('weeks') && weeks) foot.push(`${weeks.total} weeks on track`);
+  g.fillText(foot.join(' · ') || 'Small steps add up.', 60, 1270);
+  return c;
+}
+
+async function shareRecap(weeks, full) {
+  const canvas = drawRecap(weeks, full);
+  const blob = await new Promise(res => canvas.toBlob(res, 'image/png'));
+  const name = `bead-board-week-${ui.reviewWeek || weekStartOf(localDate(now(), state.zone))}.png`;
+  const file = new File([blob], name, { type: 'image/png' });
+  try {
+    if (navigator.canShare && navigator.canShare({ files: [file] }) && !window.__bbNoShare) {
+      await navigator.share({ files: [file], title: 'My week on Bead Board' });
+      return;
+    }
+  } catch (e) { if (e && e.name === 'AbortError') return; }
+  const url = URL.createObjectURL(blob);
+  const a = h('a', { href: url, download: name, hidden: true });
+  document.body.append(a); a.click();
+  setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 4000);
+  ui.notice = 'Recap image saved.';
+  render();
+}
+
+// ---------- celebrations ----------
+function burst(container, count = 14) {
+  if (!fun('celebrate') || matchMedia('(prefers-reduced-motion: reduce)').matches || !container) return;
+  const colors = ['var(--bead-color)', '#e0a100', '#d4622a', '#127a88', '#6a46b8', '#2f6e2d'];
+  const b = h('span', { class: 'burst', 'aria-hidden': 'true' });
+  for (let i = 0; i < count; i++) {
+    const a = (i / count) * Math.PI * 2, r = 50 + (i % 3) * 25;
+    b.append(h('i', { style: `--c:${colors[i % colors.length]};--dx:${Math.round(Math.cos(a) * r)}px;--dy:${Math.round(Math.sin(a) * r)}px` }));
+  }
+  container.append(b);
+  setTimeout(() => b.remove(), 1500);
+}
+
+function bigCelebration(text) {
+  if (!fun('celebrate')) return;
+  $('celebrate-text').textContent = text;
+  $('celebrate').hidden = false;
+  burst($('celebrate').querySelector('.celebrate-box'), 28);
+  clearTimeout(bigCelebration.t);
+  bigCelebration.t = setTimeout(() => { $('celebrate').hidden = true; }, 2800);
+}
+
+function renderReview() {
+  const today = localDate(now(), state.zone);
+  const thisWeek = weekStartOf(today);
+  const week = ui.reviewWeek || thisWeek;
+  const end = addDays(week, 6);
+  $('week-title').textContent = week === thisWeek ? 'This week' : `Week of ${dateLabel(week, state.zone)}`;
+  $('week-title').dataset.week = week;
+  $('week-next').disabled = week >= thisWeek;
+  const list = $('review-list');
+  list.replaceChildren();
+  const items = weekReview(state.rows, state.events, week, today, state.zone);
+  if (!items.length) { list.append(h('p', { class: 'muted', text: 'No rows to review for this week.' })); return; }
+  list.append(h('p', { class: 'muted small', text: `${dateLabel(week, state.zone)} – ${dateLabel(end, state.zone)}` }));
+  const letters = ['M', 'T', 'W', 'T', 'F', 'S', 'S'];
+  for (const it of items) {
+    list.append(h('article', { class: 'review-card', 'data-row': it.row.id, 'data-name': it.row.name, 'data-state': it.state },
+      h('p', { class: 'row-name' }, h('span', { text: it.row.name }), it.archived ? h('span', { class: 'row-sched', text: 'Archived' }) : it.row.todo ? h('span', { class: 'row-sched', text: 'To-do' }) : it.paused ? h('span', { class: 'row-sched', text: 'Paused' }) : null),
+      h('p', { class: 'review-head', 'data-headline': it.headline, text: effortFirst(it.headline) }),
+      h('div', { class: 'strip' }, it.strip.map((c, i) => h('span', {
+        class: 'day' + (c.reached || (c.reached === null && c.amount > 0) ? ' hit' : '') + (c.future || c.before || c.paused ? ' off' : ''), 'data-paused': c.paused ? 'true' : null,
+        'data-date': c.date, 'data-amount': String(c.amount), title: dateLabel(c.date, state.zone) + (c.paused ? ' (paused)' : ''),
+      }, h('b', { text: letters[i] }), c.future || c.before || c.paused ? '–' : c.reached ? '✓' : String(c.amount))))));
+  }
+}
+
+function whenLabel(t) {
+  const today = localDate(now(), state.zone);
+  const d = localDate(t, state.zone);
+  return d === addDays(today, 1) ? 'tomorrow' : dateLabel(d, state.zone);
+}
+
+function renderBoard() {
+  const board = $('board');
+  board.replaceChildren();
+  const collapsed = state.kv.collapsed || {};
+  const groups = groupRows(state.rows);
+  if (!groups.length && state.kv.setupDone && !state.rows.some(r => r.todo && !r.archived)) {
+    board.append(h('p', { class: 'muted', text: 'No active rows. Tap “Add row” to add one.' }));
+  }
+  for (const g of groups) {
+    const isOpen = !collapsed[g.category];
+    const listId = 'cat-' + g.category.toLowerCase();
+    const toggle = h('button', {
+      class: 'group-toggle', type: 'button', 'aria-expanded': String(isOpen), 'aria-controls': listId,
+      'data-category': g.category, onclick: () => toggleCategory(g.category),
+    }, h('span', { text: g.category }));
+    const body = h('div', { id: listId, hidden: !isOpen });
+    for (const sg of g.subgroups) {
+      if (g.category === 'Workouts') body.append(h('h3', { text: sg.subgroup || 'Other' }));
+      for (const row of sg.rows) body.append(rowCard(stateOf(row.id), sg.rows));
+    }
+    board.append(h('section', { class: 'category', 'data-category': g.category }, toggle, body));
+  }
+  const todos = boardTodos();
+  if (todos) board.append(todos);
+}
+
+function rowCard(st, peers) {
+  const { row, rule, total } = st;
+  const goal = st.goal;
+  const distinct = rule.counting === 'distinct-day';
+  const popped = i => (ui.pop && ui.pop.rowId === row.id && ui.pop.index === i ? ' pop' : '');
+  // A checklist shows each bead with its name: tap an open one to tick it (in any order).
+  // A ticked one stays ticked; Undo and More › Remove last log take a tick back.
+  // To stay about as tall as any other row, a checklist starts compact: one line of small
+  // bead dots (filled and open) that opens the full list of named beads when tapped. Short
+  // lists start open. The choice is remembered for each row.
+  const itemsOpen = st.items ? itemsShown(row, st.items.length) : false;
+  const dots = small => h('span', { class: 'beads' + (small ? ' beads-small' : ''), 'aria-hidden': 'true' },
+    st.fills.map((f, i) => h('span', { class: 'bead' + (itemsOpen && small ? '' : popped(i)), style: `--fill:${f.toFixed(4)}`, 'data-fill': f.toFixed(4) })));
+  const beads = st.items
+    ? h('div', { class: 'checklist', 'data-open': String(itemsOpen) },
+      h('button', { class: 'items-toggle', type: 'button', 'data-action': 'items-toggle', 'aria-expanded': String(itemsOpen),
+        'aria-label': `${itemsOpen ? 'Hide' : 'Show'} the ${st.items.length} items of ${row.name}`, onclick: () => toggleItems(row, !itemsOpen) },
+      dots(true), h('span', { class: 'items-toggle-text', text: 'Names' })),
+      itemsOpen ? h('div', { class: 'items', 'data-items': String(st.items.length) }, st.items.map((it, i) => h('button', {
+        class: 'item-chip' + popped(i), type: 'button', 'data-item': it.id, 'data-done': String(it.done), 'aria-pressed': String(it.done),
+        'aria-label': `${it.name}: ${it.done ? 'done' : 'not done'}`, disabled: !it.done && !st.ready,
+        onclick: () => {
+          if (!it.done) return logAmount(st, 1, it.id);
+          ui.rowMsg[row.id] = { text: `${it.name} is already done. Undo, or More › Remove last log, takes a tick back.` };
+          render();
+        },
+      }, h('span', { class: 'item-mark', 'aria-hidden': 'true', text: it.done ? '✓' : '○' }), h('span', { text: it.name })))) : null,
+      // Ticks made in an older version of the app carry no item name: they count, and say so.
+      st.unnamed ? h('p', { class: 'row-status', 'data-unnamed': String(st.unnamed), text: `${st.unnamed} ${st.unnamed === 1 ? 'tick' : 'ticks'} without a name, made in an older version. ${st.unnamed === 1 ? 'It counts' : 'They count'} toward the total.` }) : null)
+    : dots(false);
+  let label;
+  if (st.ready && st.items) label = `Next: ${st.nextItem.name} · ${total + 1} of ${goal}`;
+  else if (st.ready) label = presetLabel(st.preset, rule.unit);
+  else if (st.status === 'paused') label = 'Paused';
+  else if (st.reached) label = 'Goal reached ✓';
+  else if (st.dayUsed) label = 'Counted today ✓';
+  else label = 'Not started yet';
+  const presetBtn = h('button', {
+    class: 'btn btn-big', type: 'button', 'data-action': 'preset', disabled: !st.ready,
+    'aria-label': `${row.name}: ${label}`, text: label, onclick: () => logAmount(st, st.preset),
+  });
+  // A one-per-tap row ("Log one") has no use for another amount beside its button: there it
+  // sits in More. Rows counted in reps or minutes keep it beside the button.
+  const simple = !distinct && !st.items && rule.perBead === 1;
+  const exactToggle = distinct || st.items || simple ? null : h('button', {
+    class: 'btn btn-light', type: 'button', 'data-action': 'exact-toggle', disabled: !st.ready,
+    'aria-expanded': String(ui.exactFor === row.id), text: 'Other amount',
+    onclick: () => { ui.exactFor = ui.exactFor === row.id ? null : row.id; ui.rowMsg[row.id] = null; render(); if (ui.exactFor) setTimeout(() => document.querySelector(`[data-row="${row.id}"] input[name=amount]`)?.focus(), 0); },
+  });
+  const moreToggle = h('button', {
+    class: 'btn btn-light', type: 'button', 'data-action': 'more', 'aria-expanded': String(ui.moreFor === row.id),
+    'aria-label': `More for ${row.name}`, text: 'More',
+    onclick: () => { ui.moreFor = ui.moreFor === row.id ? null : row.id; render(); },
+  });
+  const schedule = (rule.period === 'once' ? 'One-time' : PERIODS[rule.period].label + (distinct ? ' · separate days' : '')) + (st.items ? ' · checklist' : '');
+  // The plain "Resets …" line is the same for every row of a period, so the compact look says it once for the list.
+  const plainReset = st.status === 'ready' && /^Resets /.test(st.note || '');
+  const card = h('article', { class: 'row-card', 'data-row': row.id, 'data-category': row.category, 'data-checklist': st.items ? 'true' : null, 'data-name': row.name, 'data-status': st.status,
+    'data-few': !st.items && (simple || distinct) && st.fills.length <= 5 ? 'true' : null, 'data-just-done': ui.justDone && ui.justDone.rowId === row.id ? 'true' : null },
+    h('div', { class: 'row-head' }, h('p', { class: 'row-name', text: row.name }), h('span', { class: 'row-sched', text: schedule })),
+    row.pinned ? h('p', { class: 'pin-tag', 'data-pinned': 'true', text: 'Pinned' }) : null,
+    h('p', { class: 'row-progress' + (st.reached ? ' done' : ''), 'data-progress': String(total), text: progressText(total, rule) }),
+    st.note ? h('p', { class: 'row-status' + (plainReset ? ' reset-note' : ''), 'data-status': st.status, text: st.note }) : null,
+    st.pending ? h('p', { class: 'row-pending', text: `New goal from ${dateLabel(localDate(st.pending.effectiveFrom, state.zone), state.zone)}: ${ruleSummary(st.pending.rule)}` }) : null,
+    row.category === 'Workouts' ? (() => {
+      const n = setsToday(state.events, row.id, localDate(now(), state.zone));
+      return n ? h('p', { class: 'row-sets', 'data-sets': String(n), text: `${n} ${n === 1 ? 'set' : 'sets'} today` }) : null;
+    })() : null,
+    beads,
+    h('div', { class: 'row-actions' }, presetBtn, exactToggle, moreToggle));
+  if (ui.exactFor === row.id && st.ready && !distinct) {
+    const input = h('input', { name: 'amount', type: 'number', inputmode: 'numeric', min: '1', max: String(goal - total), step: '1',
+      'aria-label': `Exact amount for ${row.name} in ${UNITS[rule.unit].label}` });
+    const form = h('form', { class: 'exact', novalidate: true, onsubmit: e => {
+      e.preventDefault();
+      const n = Number(input.value);
+      const problem = checkLogAmount(total, rule, n);
+      if (problem) { ui.rowMsg[row.id] = { text: problem, error: true }; render(); return; }
+      logAmount(st, n);
+    } }, input, h('span', { text: UNITS[rule.unit].label }), h('button', { class: 'btn', type: 'submit', 'data-action': 'exact-log', text: 'Log' }));
+    card.append(form);
+  }
+  const msg = ui.rowMsg[row.id];
+  if (msg) card.append(h('p', { class: 'row-msg' + (msg.error ? ' error' : ' note'), role: msg.error ? 'alert' : null, text: msg.text }));
+  if (ui.moreFor === row.id) {
+    const idx = peers ? peers.findIndex(r => r.id === row.id) : -1;
+    card.append(h('div', { class: 'row-more' },
+      simple ? h('button', { class: 'btn btn-light', type: 'button', 'data-action': 'exact-toggle', disabled: !st.ready, 'aria-expanded': String(ui.exactFor === row.id), text: 'Other amount',
+        onclick: () => { ui.exactFor = ui.exactFor === row.id ? null : row.id; ui.rowMsg[row.id] = null; render(); if (ui.exactFor) setTimeout(() => document.querySelector(`[data-row="${row.id}"] input[name=amount]`)?.focus(), 0); } }) : null,
+      h('button', { class: 'btn btn-light', type: 'button', 'data-action': 'edit', text: 'Edit', onclick: () => openEditor(row) }),
+      peers ? h('button', { class: 'btn btn-light', type: 'button', 'data-action': 'up', text: 'Move up', disabled: idx <= 0, onclick: () => move(row, 'up') }) : null,
+      peers ? h('button', { class: 'btn btn-light', type: 'button', 'data-action': 'down', text: 'Move down', disabled: idx >= peers.length - 1, onclick: () => move(row, 'down') }) : null,
+      h('button', { class: 'btn btn-light', type: 'button', 'data-action': 'pin', text: row.pinned ? 'Unpin' : 'Pin', onclick: () => pin(row, !row.pinned) }),
+      h('button', { class: 'btn btn-light', type: 'button', 'data-action': 'pause', text: row.paused ? 'Resume' : 'Pause', onclick: () => pause(row, !row.paused) }),
+      h('button', { class: 'btn btn-light', type: 'button', 'data-action': 'history', text: 'History', onclick: () => openHistory(row) }),
+      // Corrections for this period only (a tap by mistake, or starting the count again).
+      h('button', { class: 'btn btn-light', type: 'button', 'data-action': 'remove-last', text: 'Remove last log', disabled: !st.started || total === 0, onclick: () => correctRow(st, 'last') }),
+      h('button', { class: 'btn btn-light', type: 'button', 'data-action': 'reset-period', text: 'Reset to zero', disabled: !st.started || total === 0, onclick: () => correctRow(st, 'reset') }),
+      h('button', { class: 'btn btn-light', type: 'button', 'data-action': 'archive', text: 'Archive', onclick: () => archive(row, true) })));
+  }
+  return card;
+}
+
+function renderArchived() {
+  const archived = state.rows.filter(r => r.archived).sort((a, b) => a.order - b.order);
+  $('archived').hidden = archived.length === 0;
+  $('archived-toggle').textContent = `Archived rows (${archived.length})`;
+  $('archived-toggle').setAttribute('aria-expanded', String(ui.archivedOpen));
+  const list = $('archived-list');
+  list.hidden = !ui.archivedOpen;
+  list.replaceChildren(...archived.map(row => {
+    const st = stateOf(row.id);
+    return h('article', { class: 'row-card', 'data-row': row.id, 'data-archived': 'true', 'data-name': row.name },
+      h('p', { class: 'row-name', text: row.name }),
+      h('p', { class: 'row-progress', 'data-progress': String(st.total), text: progressText(st.total, st.rule) }),
+      h('div', { class: 'row-actions' },
+        h('button', { class: 'btn btn-light', type: 'button', 'data-action': 'restore', text: 'Restore', onclick: () => archive(row, false) }),
+        h('button', { class: 'btn btn-light', type: 'button', 'data-action': 'history', text: 'History', onclick: () => openHistory(row) })));
+  }));
+}
+
+function renderUndo() {
+  const undo = state.kv.undo;
+  const bar = $('undo-bar');
+  const target = undo && state.events.find(e => e.id === undo.eventId);
+  const row = undo && rowById(undo.rowId);
+  const btn = $('undo');
+  clearTimeout(renderUndo.timer);
+  if (!undoStillValid(undo, target, row, now(), state.zone)) {
+    bar.hidden = true;
+    bar.classList.remove('mini');
+    btn.textContent = 'Undo';
+    btn.removeAttribute('aria-label');
+    return;
+  }
+  // A6: the bar shows for a few seconds after a log, then shrinks to a small "Undo last" pill
+  // in the same corner of the screen, for as long as Undo is still valid. The button itself
+  // never moves in the page, so it stays in view when the page is scrolled and keeps keyboard
+  // or VoiceOver focus. The Undo rules don't change.
+  if (ui.undoFor !== undo.eventId) { ui.undoFor = undo.eventId; ui.undoBarUntil = performance.now() + UNDO_BAR_MS; }
+  const left = ui.undoBarUntil - performance.now();
+  const mini = left <= 0;
+  bar.hidden = false;
+  bar.classList.toggle('mini', mini);
+  if (mini) { btn.textContent = 'Undo last'; btn.setAttribute('aria-label', 'Undo the last log'); }
+  else { btn.textContent = 'Undo'; btn.removeAttribute('aria-label'); renderUndo.timer = setTimeout(renderUndo, left + 40); }
+  $('undo-text').textContent = row.todo ? `Done: ${row.name}.`
+    : target.item !== undefined ? `Ticked ${itemNameOf(target, row)} on ${row.name}.`
+      : `Logged ${target.amount} ${unitWord(target.unit, target.amount)} to ${row.name}.`;
+}
+
+const UNDO_BAR_MS = 8000;
+const LINGER_MS = 4000;
+
+/** The name a checklist item had when this log was made (from the log's own goal). */
+function itemNameOf(e, row) {
+  const rev = row && row.revisions.find(r => r.revision === e.revision);
+  const items = (e.rule && e.rule.items) || (rev && rev.rule && rev.rule.items) || [];
+  const it = items.find(i => i.id === e.item);
+  return it ? it.name : 'an item';
+}
+
+function renderZone() {
+  const dz = deviceZone();
+  $('zone').textContent = `Days follow ${state.zone} · weeks start Monday` + (dz !== state.zone ? ` · this phone is set to ${dz}` : '');
+  $('zone').dataset.zone = state.zone;
+}
+
+// ---------- actions ----------
+async function logAmount(st, amount, itemId) {
+  const row = st.row;
+  ui.rowMsg[row.id] = null;
+  ui.notice = '';
+  // A checklist row logs one named item: the one tapped, or the next open one in order
+  // (the main button, Quick log and routines).
+  const item = st.items ? (itemId || (st.nextItem && st.nextItem.id)) : undefined;
+  const itemLabel = st.items ? (st.items.find(i => i.id === item) || {}).name : null;
+  const result = await guarded(row.id, () => store.commitLog({ actionId: newId(), rowId: row.id, revision: st.rev.revision, periodKey: st.period.key, amount, item }));
+  if (!result) return;
+  if (result.status === 'committed') {
+    ui.exactFor = null;
+    const before = { ready: readyCount(), reached: st.reached, rewards,
+      best: bestDay(row, state.events, result.event.boardDate, now()) };
+    const gap = daysSinceLastLog([...state.events, result.event], result.event.boardDate, state.zone, result.event.id);
+    const notes = [];
+    if (isWelcomeBack(gap)) {
+      notes.push(`Welcome back! Your first log in ${gap} days.` + (fun('welcome') ? ' A bonus bead went into your jar.' : '') + ` ${row.name}: ${progressText(result.total, st.rule)}.`);
+    }
+    announce(row.todo ? `Done: ${row.name}.` : st.items ? `Ticked ${itemLabel}. ${row.name}: ${progressText(result.total, st.rule)}.` : `Logged ${amount}. ${row.name}: ${progressText(result.total, st.rule)}.`);
+    // Load and work out the rewards first, then draw once, so a quick next tap is never
+    // lost to a second redraw.
+    state = await store.loadAll();
+    await ensurePicks();
+    derive();
+    const after = stateOf(row.id);
+    const goalNow = after && !before.reached && after.reached;
+    const allDone = before.ready > 0 && readyCount() === 0;
+    if (row.todo) {
+      // A finished to-do leaves the list by itself; its log and bead stay.
+      const due = dueInstant(row, state.zone);
+      notes.push(`Done: ${row.name}.` + (fun('jar') ? ' Its bead is in your jar.' : '')
+        + (due !== null && due > now() ? ' If you added its reminder to Calendar, delete it there.' : '')
+        + (result.next ? ` The next one is in Coming up for ${dateLabel(result.next.due.date, state.zone)}.` : ''));
+      ui.todoMore = null; ui.remindFor = null; ui.remindDraft = null; ui.moved = null;
+    } else if (goalNow) {
+      notes.push(`Goal reached: ${row.name}!`);
+      // It stays in Ready now for a moment, then moves to "Done today".
+      ui.justDone = { rowId: row.id, until: performance.now() + LINGER_MS };
+      clearTimeout(logAmount.linger);
+      logAmount.linger = setTimeout(() => { if (ui.justDone && ui.justDone.rowId === row.id) { ui.justDone = null; render(); } }, LINGER_MS + 40);
+    }
+    let newBest = false;
+    if (fun('bests')) {
+      const prev = before.best.previous;
+      const nowBest = bestDay(after.row, state.events, result.event.boardDate, now());
+      if (prev && prev.amount > 0 && before.best.today <= prev.amount && nowBest.today > prev.amount) {
+        newBest = true;
+        notes.push(`New personal best for ${row.name}: ${nowBest.today} ${unitWord(nowBest.unit, nowBest.today)} in a day!`);
+      }
+    }
+    if (before.rewards && rewards) {
+      const newBadges = rewards.badges.filter(b => b.earned && !before.rewards.badges.find(x => x.key === b.key && x.earned));
+      const newStyles = rewards.styles.filter(s => s.unlocked && !before.rewards.styles.find(x => x.key === s.key && x.unlocked));
+      if (fun('three') && rewards.three.complete && !before.rewards.three.complete) notes.push(bonusNote(rewards.three.ids.length));
+      if (fun('jar') && rewards.jars > before.rewards.jars) notes.push('Your bead jar is full! It moved to the shelf and a new jar started.');
+      if (fun('styles')) for (const s of newStyles) notes.push(`New bead style unlocked: ${s.name}. Pick it in Review.`);
+      if (fun('badges')) for (const b of newBadges) notes.push(`New badge: ${b.name}${/[!?.]$/.test(b.name) ? '' : '!'}`);
+    }
+    ui.notice = notes.join(' ');
+    if (fun('celebrate')) {
+      // The newest bead bounces once; the bounce starts with this single redraw.
+      const filledAfter = st.items ? st.items.findIndex(i => i.id === item) : Math.ceil(result.total / st.rule.perBead) - 1;
+      ui.pop = { rowId: row.id, index: Math.max(0, filledAfter) };
+      setTimeout(() => { ui.pop = null; document.querySelectorAll('.bead.pop, .item-chip.pop').forEach(b => b.classList.remove('pop')); }, 380);
+    }
+    render();
+    feedback(allDone ? 'all' : goalNow ? 'goal' : 'drop');
+    if (allDone) bigCelebration('Everything ready is done for now!');
+    else if (goalNow || newBest) burst(document.querySelector(`[data-row="${row.id}"]`) || $('notice'));
+    if (row.category === 'Workouts') startRest();
+    return;
+  } else if (result.status === 'rejected') {
+    ui.rowMsg[row.id] = { text: result.reason, error: true };
+    announce(result.reason);
+  }
+  await reload();
+}
+
+async function undoLast() {
+  const expectedEventId = state.kv.undo && state.kv.undo.eventId;
+  const result = await guarded(null, () => store.commitUndo({ undoId: newId(), expectedEventId }));
+  if (!result) return;
+  await reload();
+  if (result.status === 'committed') {
+    const st = stateOf(result.target.rowId);
+    if (st && st.row.todo && result.removedNext) { ui.notice = `Undone. ${st.row.name} is back, and the next one it had scheduled was removed.`; render(); }
+    else if (st && st.row.todo && result.keptNext) { ui.notice = `Undone. ${st.row.name} is back. The next one was kept because you changed it.`; render(); }
+    announce(st && st.row.todo ? `Undone. ${st.row.name} is back on your to-dos.` :`Undone. ${st ? st.row.name + ': ' + progressText(st.total, st.rule) : ''}`);
+  } else {
+    ui.notice = result.reason || 'Nothing to undo.';
+    announce(ui.notice);
+    render();
+  }
+}
+
+async function pin(row, pinned) {
+  ui.notice = '';
+  try {
+    await store.setPinned(row.id, pinned, MAX_PINS);
+    ui.moreFor = null;
+    announce(pinned ? `${row.name} pinned to the top of Focus.` : `${row.name} unpinned.`);
+  } catch (err) {
+    ui.rowMsg[row.id] = { text: err.code === 'pin-limit' ? err.message : 'Not saved. Try again.', error: true };
+  }
+  await reload();
+}
+
+async function pause(row, paused) {
+  ui.notice = '';
+  if (!(await guarded(row.id, () => store.setPaused(row.id, paused)))) return;
+  ui.moreFor = null;
+  await reload();
+  const st = stateOf(row.id);
+  const text = paused
+    ? `${row.name} is paused. Its goal and logs are kept; it’s off Ready now until you resume it.`
+    : `Welcome back to ${row.name}. ${st.started ? progressText(st.total, st.rule) + (st.period && st.period.endDate ? ` this ${({ d: 'day', w: 'week', m: 'month', q: 'quarter' })[st.period.key[0]]}` : '') + '.' : st.note + '.'}`;
+  ui.rowMsg[row.id] = { text };
+  ui.notice = paused ? '' : text;
+  announce(text);
+  render();
+}
+
+// ---------- sound and buzz (optional; fail quietly where unsupported) ----------
+let audio = null;
+/** Short sounds made in code: a bead drop, a goal chime, and a bigger all-done chime. */
+function tone(freqs, step = 0.09, len = 0.16, type = 'triangle') {
+  audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+  if (audio.state === 'suspended') audio.resume();
+  freqs.forEach((f, i) => {
+    const t0 = audio.currentTime + i * step;
+    const o = audio.createOscillator(), g = audio.createGain();
+    o.type = type;
+    o.frequency.setValueAtTime(Array.isArray(f) ? f[0] : f, t0);
+    if (Array.isArray(f)) o.frequency.exponentialRampToValueAtTime(f[1], t0 + len * 0.8);
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.exponentialRampToValueAtTime(0.16, t0 + 0.01);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + len);
+    o.connect(g).connect(audio.destination);
+    o.start(t0); o.stop(t0 + len + 0.02);
+  });
+}
+function feedback(kind = 'drop') {
+  const s = state.kv.settings || {};
+  if (s.sound) {
+    try {
+      if (kind === 'all') tone([523, 659, 784, 1047, 1319], 0.08, 0.22);
+      else if (kind === 'goal') tone([659, 784, 1047], 0.09, 0.2);
+      else tone([[1400, 700]], 0, 0.12, 'sine');
+    } catch { /* no sound available: stay quiet */ }
+  }
+  if (s.buzz) {
+    try { if (typeof navigator.vibrate === 'function') navigator.vibrate(kind === 'drop' ? 25 : [30, 40, 30]); } catch { /* not allowed: stay quiet */ }
+  }
+}
+const canBuzz = () => typeof navigator.vibrate === 'function';
+
+// ---------- settings, export and restore ----------
+function openSettings() {
+  const s = state.kv.settings || {};
+  $('set-sound').checked = !!s.sound;
+  $('set-buzz').checked = !!s.buzz;
+  $('buzz-note').hidden = canBuzz();
+  $('set-theme').value = s.theme === 'light' || s.theme === 'dark' ? s.theme : 'auto';
+  $('set-look').value = lookOf(s);
+  $('set-rest').checked = !!(s.rest && s.rest.on);
+  $('set-rest-sec').value = String((s.rest && s.rest.seconds) || 60);
+  $('fun-toggles').replaceChildren(...Object.entries(FUN_FEATURES).map(([key, label]) => {
+    const box = h('input', { type: 'checkbox', id: 'fun-' + key, checked: funOn(s, key) });
+    box.addEventListener('change', () => saveFun(key, box.checked));
+    return h('label', { class: 'check' }, box, ' ' + label);
+  }));
+  $('export-msg').textContent = state.kv.lastExport
+    ? `Last backup: ${instantLabel(Date.parse(state.kv.lastExport), state.zone)}.`
+    : 'No backup saved from this board yet.';
+  $('import-result').replaceChildren();
+  $('import-file').value = '';
+  ui.pendingImport = null;
+  $('share-backup').hidden = !(navigator.canShare && navigator.canShare({ files: [new File(['{}'], 'x.json', { type: 'application/json' })] }));
+  renderPutBack();
+  renderZoneSetting();
+  $('zone-msg').textContent = '';
+  $('settings-zone').textContent = `Weeks start Monday. ${APP_VERSION}.`;
+  $('settings').showModal();
+}
+
+function renderZoneSetting() {
+  const dz = deviceZone();
+  let zones = [];
+  try { zones = Intl.supportedValuesOf('timeZone'); } catch { zones = []; }
+  zones = [...new Set([state.zone, dz, ...zones])];
+  const opt = z => h('option', { value: z, text: z === dz ? `${z} (this phone)` : z, selected: z === state.zone });
+  $('set-zone').replaceChildren(...zones.map(opt));
+}
+
+async function changeZone() {
+  const zone = $('set-zone').value;
+  if (zone === state.zone) return;
+  if (!confirm(`Make days follow ${zone} from now on? Saved logs keep their dates.`)) { renderZoneSetting(); return; }
+  if ((await guarded(null, () => store.setZone(zone).then(() => true))) === undefined) { renderZoneSetting(); return; }
+  await reload();
+  $('zone-msg').textContent = `Days now follow ${zone}.`;
+}
+
+const copyWhy = { 'before-restore': 'before a restore', 'before-put-back': 'before a put-back' };
+const describeBoard = s => `${s.rows} ${s.rows === 1 ? 'row' : 'rows'}, ${s.logs} ${s.logs === 1 ? 'log' : 'logs'}${s.lastLog ? `, last log ${instantLabel(Date.parse(s.lastLog), state.zone)}` : ''}`;
+
+/** Saved boards (safety copies), each with a guarded put-back (review G1/G2). */
+async function renderPutBack() {
+  // Read only here, when Settings needs them (review H3).
+  try { ui.safety = await store.loadSafety(); } catch { ui.safety = []; }
+  const stack = ui.safety;
+  $('put-back').hidden = !stack.length;
+  if (!stack.length) { $('put-back-list').replaceChildren(); return; }
+  $('put-back-text').textContent = `Saved boards (kept automatically, newest first, up to ${SAFETY_COPIES}). Putting one back swaps it with your current board, which is saved first.`;
+  $('put-back-list').replaceChildren(...stack.map(c => h('div', { class: 'import-box', 'data-copy': c.id },
+    h('p', { class: 'small', text: `Saved ${instantLabel(Date.parse(c.savedAt), state.zone)} (${copyWhy[c.reason] || 'safety copy'}): ${describeBoard(c.summary)}.` }),
+    h('button', { class: 'btn btn-light', type: 'button', 'data-put-back': c.id, text: 'Put back this board', onclick: () => putBack(c) }))));
+}
+
+async function saveSettings() {
+  const settings = { ...(state.kv.settings || {}), sound: $('set-sound').checked, buzz: $('set-buzz').checked };
+  if ((await guarded(null, () => store.setKv('settings', settings).then(() => true))) === undefined) return;
+  await reload();
+  if (settings.sound || settings.buzz) feedback();
+}
+
+async function saveFun(key, on) {
+  const s = settingsOf();
+  // Turning a bonus off stops new ones from that day; beads already earned stay (review H4).
+  const funOff = { ...(s.funOff || {}) };
+  if (on) delete funOff[key]; else funOff[key] = localDate(now(), state.zone);
+  const settings = { ...s, fun: { ...(s.fun || {}), [key]: on }, funOff };
+  if ((await guarded(null, () => store.setKv('settings', settings).then(() => true))) === undefined) return;
+  await reload();
+}
+
+function backupBlob() {
+  const data = makeBackup(state, now(), APP_VERSION);
+  const name = backupFileName(localDate(now(), state.zone));
+  const logs = data.events.filter(e => e.type === 'log').length;
+  return { name, logs, rows: data.rows.length, blob: new Blob([JSON.stringify(data, null, 1)], { type: 'application/json' }) };
+}
+
+async function exportBackup() {
+  await reload();
+  const b = backupBlob();
+  const url = URL.createObjectURL(b.blob);
+  const a = h('a', { href: url, download: b.name, hidden: true });
+  document.body.append(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 4000);
+  $('export-msg').textContent = `Backup ready: ${b.name} (${b.rows} rows, ${b.logs} logs). On iPhone, choose where to save it, such as Files.`;
+  await store.setKv('lastExport', new Date(now()).toISOString());
+}
+
+async function shareBackup() {
+  await reload();
+  const b = backupBlob();
+  try {
+    await navigator.share({ files: [new File([b.blob], b.name, { type: 'application/json' })], title: 'Bead Board backup' });
+    $('export-msg').textContent = `Backup shared: ${b.name}.`;
+    await store.setKv('lastExport', new Date(now()).toISOString());
+  } catch (e) {
+    if (e && e.name !== 'AbortError') $('export-msg').textContent = 'Sharing didn’t work here. Use “Save a backup file” instead.';
+  }
+}
+
+async function chooseImport() {
+  const file = $('import-file').files[0];
+  const box = $('import-result');
+  box.replaceChildren();
+  ui.pendingImport = null;
+  if (!file) return;
+  let text = '';
+  try { text = await file.text(); } catch { text = ''; }
+  const res = readBackup(text);
+  if (!res.ok) {
+    box.append(h('div', { class: 'import-box bad', 'data-import': 'invalid' },
+      h('p', { class: 'error', text: `This file can’t be restored. Nothing was changed.` }),
+      h('ul', {}, res.problems.map(p => h('li', { text: p })))));
+    return;
+  }
+  ui.pendingImport = res;
+  // Read the saved boards here, so the "oldest will be dropped" line never depends on a
+  // load that was still running when the file was chosen (review J3).
+  try { ui.safety = await store.loadSafety(); } catch { /* keep what Settings already showed */ }
+  const curLogs = state.events.filter(e => e.type === 'log').length;
+  const s = res.summary;
+  const zoneNote = s.zone !== state.zone ? ` Its days follow ${s.zone}.` : '';
+  box.append(h('div', { class: 'import-box', 'data-import': 'valid' },
+    h('p', { text: `Backup from ${s.exportedAt ? instantLabel(Date.parse(s.exportedAt), state.zone) : 'an unknown date'}: ${s.rows} rows (${s.archived} archived) and ${s.logs} logs.${zoneNote}` }),
+    h('p', { class: 'small', text: `Restoring replaces this board (${state.rows.length} rows, ${curLogs} logs). This board is kept first as a safety copy, so you can put it back afterwards.` + ((ui.safety || []).length >= SAFETY_COPIES ? ` Your oldest saved board (${instantLabel(Date.parse(ui.safety[SAFETY_COPIES - 1].savedAt), state.zone)}) will be dropped to make room.` : '') }),
+    h('div', { class: 'row-actions' },
+      h('button', { class: 'btn', type: 'button', id: 'import-confirm', text: 'Replace with this backup', onclick: confirmImport }),
+      h('button', { class: 'btn btn-light', type: 'button', id: 'import-cancel', text: 'Cancel', onclick: () => { ui.pendingImport = null; box.replaceChildren(); $('import-file').value = ''; } }))));
+}
+
+async function confirmImport() {
+  const res = ui.pendingImport;
+  if (!res) return;
+  ui.pendingImport = null;
+  let counts;
+  try { counts = await store.restoreData(res.data); }
+  catch {
+    $('import-result').replaceChildren(h('p', { class: 'error', 'data-import': 'failed', text: 'Restore didn’t finish, so nothing was changed. Try again.' }));
+    await reload().catch(() => {});
+    return;
+  }
+  $('import-file').value = '';
+  ui.moreFor = null; ui.exactFor = null; ui.rowMsg = {};
+  await reload();
+  $('import-result').replaceChildren(h('p', { class: 'note', 'data-import': 'done', text: `Restored ${counts.rows} rows and ${res.summary.logs} logs.` }));
+  await renderPutBack();
+  ui.notice = `Board restored from backup: ${counts.rows} rows and ${res.summary.logs} logs.`;
+  render();
+}
+
+async function putBack(copy) {
+  const curLogs = state.events.filter(e => e.type === 'log');
+  const cur = boardSummary(state.rows, state.events);
+  // Logs on the current board that the saved board doesn't have.
+  const savedIds = new Set((copy.data.events || []).map(e => e.id));
+  const newer = curLogs.filter(e => !savedIds.has(e.id)).length;
+  const text = `Replace your current board (${describeBoard(cur)}) with the board saved ${instantLabel(Date.parse(copy.savedAt), state.zone)} (${describeBoard(copy.summary)})?`
+    + (newer ? `\n\nYour current board has ${newer} ${newer === 1 ? 'log' : 'logs'} that the saved board doesn’t.` : '')
+    + '\n\nYour current board is saved first as a safety copy, so you can switch back.';
+  if (!confirm(text)) return;
+  let counts;
+  try { counts = await store.putBack(copy.id); }
+  catch { $('import-result').replaceChildren(h('p', { class: 'error', text: 'Nothing was changed. Try again.' })); await reload().catch(() => {}); return; }
+  ui.moreFor = null; ui.exactFor = null; ui.rowMsg = {};
+  await reload();
+  $('import-result').replaceChildren(h('p', { class: 'note', 'data-import': 'put-back', text: `Put back the board from ${instantLabel(Date.parse(copy.savedAt), state.zone)} (${counts.rows} rows). Your previous board is saved above.` }));
+  await renderPutBack();
+  ui.notice = 'The saved board is back. Your previous board was kept as a safety copy.';
+  render();
+}
+
+// Whether a checklist row shows its named beads. Remembered per row in the same saved map
+// as the collapsed categories ("items:<row id>": true = compact). Not set yet: lists of up
+// to four items start open, longer ones start compact.
+const SHORT_LIST = 4;
+function itemsShown(row, count) {
+  const v = (state.kv.collapsed || {})['items:' + row.id];
+  return v === undefined ? count <= SHORT_LIST : !v;
+}
+async function toggleItems(row, open) {
+  if ((await guarded(row.id, () => store.setCollapsed('items:' + row.id, !open).then(() => true))) === undefined) return;
+  await reload();
+}
+
+async function toggleCategory(category) {
+  // Only this one key changes, inside the store, so another tab's choices are kept.
+  const next = !(state.kv.collapsed || {})[category];
+  if ((await guarded(null, () => store.setCollapsed(category, next).then(() => true))) === undefined) return;
+  await reload();
+}
+
+async function move(row, direction) {
+  const updates = moveRow(state.rows, row.id, direction);
+  if (!updates.length) return;
+  if ((await guarded(row.id, () => store.setOrders(updates).then(() => true))) === undefined) return;
+  announce(`${row.name} moved ${direction}.`);
+  await reload();
+}
+
+async function archive(row, archived) {
+  if (!(await guarded(row.id, () => store.setArchived(row.id, archived)))) return;
+  ui.moreFor = null;
+  const text = archived ? `${row.name} archived. Its history is kept.` : `${row.name} restored.`;
+  if (row.todo) ui.notice = archived ? `${row.name} removed. You can restore it from “Archived rows” on the Board.` : `${row.name} is back on your to-dos.`;
+  announce(row.todo ? ui.notice : text);
+  await reload();
+}
+
+// ---------- row form ----------
+function rowForm(values, prefix) {
+  const id = n => `${prefix}-${n}`;
+  const rule = normalizeRule(values.rule);
+  const name = h('input', { id: id('name'), name: 'name', type: 'text', maxlength: '60', value: values.name || '', autocomplete: 'off', class: 'full' });
+  const category = h('select', { id: id('category'), name: 'category' }, CATEGORIES.map(c => h('option', { value: c, text: c, selected: c === values.category })));
+  const subgroup = h('select', { id: id('subgroup'), name: 'subgroup' }, WORKOUT_GROUPS.map(g => h('option', { value: g, text: g, selected: g === values.subgroup })));
+  const subWrap = h('div', {}, h('label', { for: id('subgroup'), text: 'Workout group' }), subgroup);
+  const period = h('select', { id: id('period'), name: 'period' }, Object.entries(PERIODS).map(([k, p]) => h('option', { value: k, text: p.label, selected: k === rule.period })));
+  const counting = h('select', { id: id('counting'), name: 'counting' }, Object.entries(COUNTING).map(([k, t]) => h('option', { value: k, text: t, selected: k === rule.counting })));
+  const beads = h('input', { id: id('beads'), name: 'beads', type: 'number', inputmode: 'numeric', min: '1', max: String(MAX_BEADS), step: '1', value: String(rule.beads) });
+  const beadsLabel = h('label', { for: id('beads') });
+  const perBead = h('input', { id: id('perBead'), name: 'perBead', type: 'number', inputmode: 'numeric', min: '1', step: '1', value: String(rule.perBead) });
+  const unit = h('select', { id: id('unit'), name: 'unit' }, AMOUNT_UNITS.map(k => h('option', { value: k, text: UNITS[k].label, selected: k === rule.unit })));
+  const amountLabel = h('label', { for: id('perBead'), text: 'Amount per bead' });
+  const amountWrap = h('div', {}, amountLabel, perBead);
+  const unitWrap = h('div', {}, h('label', { for: id('unit'), text: 'Unit' }), unit);
+  const preview = h('p', { class: 'preview', 'data-preview': '' });
+  // Kind: a count (taps add up), or a checklist (each bead has its own name).
+  const startsAsList = isChecklist(rule);
+  const kind = h('select', { id: id('kind'), name: 'kind' },
+    h('option', { value: 'count', text: 'Count (taps add up)', selected: !startsAsList }),
+    h('option', { value: 'checklist', text: 'Checklist (each bead has a name)', selected: startsAsList }));
+  // The items being edited. Each keeps its ID, so renaming or reordering one never changes
+  // what an earlier log meant. A new line gets a new ID.
+  const draft = startsAsList ? rule.items.map(i => ({ id: i.id, name: i.name })) : [];
+  const freshId = () => { let x; do { x = 'i' + Math.random().toString(36).slice(2, 8); } while (draft.some(d => d.id === x)); return x; };
+  if (!draft.length) for (let i = 0; i < 3; i++) draft.push({ id: freshId(), name: '' });
+  const itemList = h('div', { class: 'item-edit-list', 'data-item-list': '' });
+  const addItem = h('button', { class: 'btn btn-light', type: 'button', 'data-action': 'item-add', text: 'Add item' });
+  const itemsWrap = h('div', { 'data-items-editor': '' },
+    h('p', { class: 'field-label', id: id('items-label'), text: `Items (up to ${MAX_BEADS}, one bead each)` }), itemList, addItem,
+    h('p', { class: 'muted small', text: 'Tip: paste a list with one item per line into any box.' }));
+  const countingWrap = h('div', {}, h('label', { for: id('counting'), text: 'Counts' }), counting);
+  const countRow = h('div', { class: 'field-row' }, h('div', {}, beadsLabel, beads), amountWrap, unitWrap);
+  let update = () => {};
+  const drawItems = focusAt => {
+    itemList.replaceChildren(...draft.map((d, i) => {
+      const input = h('input', { type: 'text', name: 'item', 'data-id': d.id, maxlength: String(MAX_ITEM_NAME), value: d.name, autocomplete: 'off', 'aria-label': `Item ${i + 1}`, enterkeyhint: 'next' });
+      input.addEventListener('input', () => { d.name = input.value; update(); });
+      input.addEventListener('keydown', e => {
+        if (e.key !== 'Enter') return;
+        e.preventDefault();            // Enter moves to a new line; it never saves the form
+        if (draft.length < MAX_BEADS) { draft.splice(i + 1, 0, { id: freshId(), name: '' }); drawItems(i + 1); update(); }
+      });
+      input.addEventListener('paste', e => {
+        const text = (e.clipboardData || window.clipboardData).getData('text') || '';
+        const lines = text.split(/\r?\n/).map(s => s.trim().slice(0, MAX_ITEM_NAME)).filter(Boolean);
+        if (lines.length < 2) return;
+        e.preventDefault();
+        d.name = lines[0];
+        const room = MAX_BEADS - draft.length;
+        draft.splice(i + 1, 0, ...lines.slice(1, 1 + Math.max(0, room)).map(n => ({ id: freshId(), name: n })));
+        drawItems(); update();
+      });
+      const mv = dir => () => { const j = i + dir; if (j < 0 || j >= draft.length) return; [draft[i], draft[j]] = [draft[j], draft[i]]; drawItems(); update(); };
+      return h('div', { class: 'item-edit', 'data-item-row': d.id }, input,
+        h('button', { class: 'btn btn-light', type: 'button', 'data-action': 'item-up', 'aria-label': `Move item ${i + 1} up`, text: '↑', disabled: i === 0, onclick: mv(-1) }),
+        h('button', { class: 'btn btn-light', type: 'button', 'data-action': 'item-down', 'aria-label': `Move item ${i + 1} down`, text: '↓', disabled: i === draft.length - 1, onclick: mv(1) }),
+        h('button', { class: 'btn btn-light', type: 'button', 'data-action': 'item-remove', 'aria-label': `Remove item ${i + 1}`, text: '✕', disabled: draft.length === 1,
+          onclick: () => { draft.splice(i, 1); drawItems(); update(); } }));
+    }));
+    addItem.disabled = draft.length >= MAX_BEADS;
+    if (focusAt !== undefined) itemList.querySelectorAll('input')[focusAt]?.focus();
+  };
+  addItem.addEventListener('click', () => { if (draft.length < MAX_BEADS) { draft.push({ id: freshId(), name: '' }); drawItems(draft.length - 1); update(); } });
+  drawItems();
+  const wrap = h('div', {},
+    h('label', { for: id('name'), text: 'Name' }), name,
+    h('label', { for: id('kind'), text: 'Kind' }), kind,
+    h('div', { class: 'field-row' },
+      h('div', {}, h('label', { for: id('category'), text: 'Category' }), category), subWrap),
+    h('div', { class: 'field-row' },
+      h('div', {}, h('label', { for: id('period'), text: 'Repeats' }), period), countingWrap),
+    countRow, itemsWrap,
+    preview);
+  if (rule.counting === 'distinct-day') { perBead.value = '1'; unit.value = 'times'; }
+  if (startsAsList) { beads.value = '10'; perBead.value = '5'; unit.value = 'reps'; }   // sensible numbers if switched to a count
+  update = () => {
+    subWrap.hidden = category.value !== 'Workouts';
+    const list = kind.value === 'checklist';
+    const distinct = !list && counting.value === 'distinct-day';
+    countingWrap.hidden = list;
+    countRow.hidden = list;
+    itemsWrap.hidden = !list;
+    amountWrap.hidden = distinct;
+    unitWrap.hidden = distinct;
+    // Workout rows use workout words: each bead is a set.
+    const workout = !list && !distinct && category.value === 'Workouts';
+    beadsLabel.textContent = distinct ? `Days (1–${MAX_BEADS}, one bead each)` : workout ? `Sets (1–${MAX_BEADS})` : `Beads (1–${MAX_BEADS})`;
+    amountLabel.textContent = workout ? (unit.value === 'minutes' ? 'Minutes per set' : unit.value === 'times' ? 'Amount per set' : 'Reps per set') : 'Amount per bead';
+    const r = readRule(wrap);
+    const problems = validateRule(r);
+    preview.textContent = problems.length ? problems.join(' ') : explainRule(r);
+    preview.classList.toggle('error', problems.length > 0);
+  };
+  for (const el of [kind, category, period, counting, beads, perBead, unit]) { el.addEventListener('input', update); el.addEventListener('change', update); }
+  update();
+  return wrap;
+}
+
+function readRule(root) {
+  const v = n => root.querySelector(`[name=${n}]`).value;
+  if (v('kind') === 'checklist') {
+    // Empty lines are left out; each kept line keeps its own ID.
+    const items = [...root.querySelectorAll('[data-item-list] input[name=item]')].map(el => ({ id: el.dataset.id, name: el.value.trim() })).filter(i => i.name);
+    return checklistRule(items, v('period'));
+  }
+  const counting = v('counting');
+  return counting === 'distinct-day'
+    ? { beads: Number(v('beads')), perBead: 1, unit: 'days', period: v('period'), counting }
+    : { beads: Number(v('beads')), perBead: Number(v('perBead')), unit: v('unit'), period: v('period'), counting };
+}
+
+function readForm(root) {
+  const v = n => root.querySelector(`[name=${n}]`).value;
+  const category = v('category');
+  return { name: v('name').trim(), category, subgroup: category === 'Workouts' ? v('subgroup') : null, rule: readRule(root) };
+}
+
+let editorTarget = null;
+function openEditor(row, starter) {
+  editorTarget = row ? { mode: 'edit', rowId: row.id } : { mode: 'add' };
+  let values;
+  if (row) {
+    const t = now();
+    const latest = pendingRevision(row, t) || revisionAt(row, t);
+    values = { ...row, rule: latest.rule };
+  } else {
+    values = starter || { name: '', category: 'Workouts', subgroup: 'Upper body', rule: { beads: 10, perBead: 5, unit: 'reps', period: 'day', counting: 'any' } };
+  }
+  $('editor-title').textContent = row ? `Edit ${row.name}` : 'New row';
+  $('editor-save').textContent = row ? 'Save' : 'Add row';
+  $('editor-error').textContent = '';
+  $('editor-fields').replaceChildren(rowForm(values, 'ed'));
+  $('editor').showModal();
+}
+
+async function saveEditor(e) {
+  e.preventDefault();
+  const data = readForm($('editor-fields'));
+  const problems = [...validateRowMeta(data), ...validateRule(data.rule)];
+  if (problems.length) { $('editor-error').textContent = problems.join(' '); return; }
+  try {
+    if (editorTarget.mode === 'add') {
+      const row = await store.addRow(data);
+      const startsLater = row.revisions[0].effectiveFrom > now();
+      announce(`${data.name} added. ${explainRule(data.rule)}`);
+      if (startsLater) ui.rowMsg[row.id] = { text: `There aren’t enough days left this ${PERIODS[data.rule.period].word} for this goal, so it starts with the next full ${PERIODS[data.rule.period].word}.` };
+    } else {
+      let result;
+      try {
+        result = await store.editRow(editorTarget.rowId, data);
+      } catch (err) {
+        if (err.code !== 'needs-fresh-start') throw err;
+        const ok = confirm('This one-time row already has logs. Changing its goal closes that attempt and starts again at 0. The earlier logs stay in its history with their original goal. Continue?');
+        if (!ok) return;
+        result = await store.editRow(editorTarget.rowId, data, { startFresh: true });
+      }
+      const text = result.outcome === 'pending'
+        ? `Saved. The new goal starts ${result.effectiveLabel}. Until then the current goal stays.`
+        : result.outcome === 'new-revision' ? 'Saved. The new goal starts now; earlier logs keep their original goal in History.'
+        : result.outcome === 'cancelled' ? 'Change cancelled. The current goal stays.' : 'Saved.';
+      ui.rowMsg[editorTarget.rowId] = { text };
+      announce(`${data.name}: ${text}`);
+    }
+    $('editor').close();
+    ui.moreFor = null;
+    await reload();
+  } catch (err) {
+    // Validation problems come back as plain sentences; anything else is a failed save.
+    $('editor-error').textContent = store.closed ? 'A newer version is ready. Reloading…'
+      : err instanceof DOMException || !err.message ? 'Not saved. Try again.' : err.message;
+  }
+}
+
+function openPicker() {
+  const used = new Set(state.rows.filter(r => !r.archived).map(r => r.name.toLowerCase()));
+  // The newest goal of each row on the board (a change that waits for the next reset counts).
+  const mine = new Map(state.rows.filter(r => !r.archived && r.revisions && r.revisions.length).map(r => [r.name.toLowerCase(), r.revisions[r.revisions.length - 1].rule]));
+  const list = $('picker-list');
+  const items = [h('button', { class: 'pick', type: 'button', 'data-starter': 'custom', onclick: () => { $('picker').close(); openEditor(null); } },
+    h('span', { text: 'Custom row' }), h('small', { text: 'Start from blank' })),
+    h('button', { class: 'pick', type: 'button', 'data-starter': 'checklist', onclick: () => {
+      $('picker').close();
+      openEditor(null, { name: '', category: 'Habits', subgroup: null, rule: { beads: 0, perBead: 1, unit: 'times', period: 'day', counting: 'any', items: [] } });
+    } }, h('span', { text: 'Checklist row' }), h('small', { text: 'One row where each bead has a name, like ten stretches' })),
+    h('button', { class: 'pick', type: 'button', 'data-starter': 'packs', onclick: () => { $('picker').close(); openPacks(); } },
+      h('span', { text: 'Starter packs' }), h('small', { text: 'Ready-made sets: strength, skincare, home, appointments and more' }))];
+  for (const cat of CATEGORIES) {
+    items.push(h('h3', { text: cat }));
+    for (const s of STARTERS.filter(s => s.category === cat)) {
+      items.push(h('button', { class: 'pick', type: 'button', 'data-starter': s.key, onclick: () => { $('picker').close(); openEditor(null, s); } },
+        // A starter already on the board shows the goal the user has now, not the starter's default.
+        h('span', { text: s.name + (used.has(s.name.toLowerCase()) ? ' (on your board)' : '') }), h('small', { text: ruleSummary(mine.get(s.name.toLowerCase()) || s.rule) })));
+    }
+  }
+  list.replaceChildren(...items);
+  $('picker').showModal();
+}
+
+function openHistory(row) {
+  const undone = undoneIds(state.events);
+  // Why each reversed log was reversed: an Undo, a removed last log, or a reset.
+  const whyUndone = new Map(state.events.filter(e => e.type === 'undo').map(e => [e.target, e.why || 'undone']));
+  const zone = state.zone;
+  const t = now();
+  const cur = revisionAt(row, t);
+  const logs = state.events.filter(e => e.type === 'log' && e.rowId === row.id).sort((a, b) => b.seq - a.seq);
+  $('history-title').textContent = `History: ${row.name}`;
+  const items = [];
+  const revs = [...row.revisions].sort((a, b) => b.effectiveFrom - a.effectiveFrom || b.revision - a.revision);
+  for (const rev of revs) {
+    const revLogs = logs.filter(e => e.revision === rev.revision);
+    const label = rev.effectiveFrom > t ? `Next goal (from ${dateLabel(localDate(rev.effectiveFrom, zone), zone)})`
+      : cur && rev.revision === cur.revision ? 'Current goal' : 'Earlier goal';
+    const from = rev.effectiveFrom > 0 ? ` · since ${instantLabel(Math.min(rev.effectiveFrom, Date.parse(rev.startedAt) || rev.effectiveFrom), zone)}` : '';
+    items.push(h('h3', { 'data-revision': String(rev.revision), text: `${label}: ${ruleSummary(rev.rule)}${rev.effectiveFrom > t ? '' : from}` }));
+    if (!revLogs.length) { items.push(h('p', { class: 'muted', text: 'No logs.' })); continue; }
+    const periods = [...new Set(revLogs.map(e => e.periodKey || 'once:' + e.revision))];
+    for (const pk of periods) {
+      const pLogs = revLogs.filter(e => (e.periodKey || 'once:' + e.revision) === pk);
+      const live = pLogs.filter(e => !undone.has(e.id)).reduce((s, e) => s + e.amount, 0);
+      const r = normalizeRule(rev.rule);
+      items.push(h('p', { class: 'history-period', 'data-period': pk, text: `${periodTitle(pk, zone)}: ${progressText(live, r).split(' · ')[0]}` }));
+      for (const e of pLogs) {
+        const isUndone = undone.has(e.id);
+        items.push(h('div', { class: 'history-item' + (isUndone ? ' undone' : ''), 'data-event': e.id },
+          h('span', { class: 'amt', 'data-unnamed': e.item === undefined && isChecklist(rev.rule) ? 'true' : null,
+            text: e.item !== undefined ? `✓ ${itemNameOf(e, row)}`
+              : isChecklist(rev.rule) ? `Ticked without a name${e.amount > 1 ? ` (${e.amount})` : ''}` : e.unit === 'days' ? 'Counted a day' : `+${e.amount} ${unitWord(e.unit, e.amount)}` }), ' ',
+          h('small', { class: 'muted', 'data-why': isUndone ? (whyUndone.get(e.id) || 'undone') : null,
+            text: instantLabel(e.atMs ?? Date.parse(e.at), zone) + (isUndone ? ({ removed: ' · Removed', reset: ' · Reset' })[whyUndone.get(e.id)] || ' · undone' : '') }),
+          isUndone ? null : h('button', { class: 'link-btn note-btn', type: 'button', 'data-action': 'note', 'aria-label': e.note ? 'Edit note' : 'Add note', text: e.note ? '✎ Edit note' : '✎ Note', onclick: () => openNote(e.id) }),
+          e.note ? h('span', { class: 'note-text', 'data-note': '', text: e.note }) : null));
+      }
+    }
+  }
+  if (row.todo) {
+    // A to-do's own history: its repeat, and each time it was moved to tomorrow.
+    const extra = [];
+    if (repeatText(row.repeat)) extra.push(h('p', { class: 'muted small', 'data-repeat': '', text: repeatText(row.repeat) + '.' }));
+    if (row.spawnedBy) extra.push(h('p', { class: 'muted small', 'data-spawned': '', text: 'Scheduled when the one before it was finished.' }));
+    for (const m of [...(Array.isArray(row.moves) ? row.moves : [])].reverse()) {
+      extra.push(h('div', { class: 'history-item' + (m.undone ? ' undone' : ''), 'data-move': m.id },
+        h('span', { class: 'amt', text: `Moved to ${dateLabel(m.to, zone)}` }), ' ',
+        h('small', { class: 'muted', text: instantLabel(Date.parse(m.at), zone) + (m.undone ? ' · undone' : '') })));
+    }
+    if (extra.length) items.push(h('h3', { text: 'Changes' }), ...extra);
+  }
+  historyRow = row;
+  $('history-list').replaceChildren(...items);
+  renderHistoryExtra(row);
+  if (!$('history').open) $('history').showModal();
+}
+
+let historyRow = null;
+let chartMode = 'week';
+function renderHistoryExtra(row) {
+  const box = $('history-extra');
+  box.replaceChildren();
+  const today = localDate(now(), state.zone);
+  if (fun('bests')) {
+    const b = bestDay(row, state.events, today, now());
+    if (b.best) box.append(h('p', { class: 'history-period', id: 'best-day', text: `Best day: ${b.best.amount} ${unitWord(b.unit, b.best.amount)} (${dateLabel(b.best.date, state.zone)})` }));
+  }
+  if (!fun('charts')) return;
+  const series = chartSeries(row, state.events, today, chartMode, 12);
+  const max = Math.max(1, ...series.points.map(p => p.value));
+  const W = 320, H = 150, bw = W / series.points.length;
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', `0 0 ${W} ${H + 18}`);
+  svg.setAttribute('class', 'chart');
+  svg.setAttribute('role', 'img');
+  svg.setAttribute('aria-label', `${row.name} per ${chartMode}: ` + series.points.map(p => p.value).join(', '));
+  const el = (tag, attrs, text) => { const e = document.createElementNS(ns, tag); for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v); if (text) e.textContent = text; return e; };
+  svg.append(el('line', { x1: 0, y1: H, x2: W, y2: H, stroke: 'var(--line)', 'stroke-width': 2 }));
+  series.points.forEach((p, i) => {
+    const bh = Math.round((p.value / max) * (H - 16));
+    svg.append(el('rect', { x: i * bw + 3, y: H - bh, width: bw - 6, height: bh, rx: 3, fill: 'var(--bead-color)', 'data-value': String(p.value), 'data-start': p.start }));
+    if (i % 3 === 2 || i === series.points.length - 1) {
+      const lbl = chartMode === 'week' ? dateLabel(p.start, state.zone).replace(/^\w+, /, '') : new Date(p.start + 'T12:00:00Z').toLocaleString('en-US', { month: 'short', timeZone: 'UTC' });
+      const last = i === series.points.length - 1;
+      svg.append(el('text', { x: last ? W - 1 : i * bw + bw / 2, y: H + 14, 'text-anchor': last ? 'end' : 'middle', 'font-size': 10, fill: 'var(--muted)' }, lbl));
+    }
+  });
+  const tab = (mode, text) => h('button', { class: 'btn btn-light', type: 'button', 'data-chart': mode, 'aria-pressed': String(chartMode === mode), text,
+    onclick: () => { chartMode = mode; renderHistoryExtra(row); } });
+  box.append(h('div', { class: 'chart-tabs' }, tab('week', 'By week'), tab('month', 'By month')),
+    h('p', { class: 'muted small', id: 'chart-caption', text: `${series.unit === 'beads' ? 'Beads' : UNITS[series.unit] ? UNITS[series.unit].label[0].toUpperCase() + UNITS[series.unit].label.slice(1) : 'Total'} per ${chartMode}, last 12` }), svg);
+}
+
+// ---------- Focus controls ----------
+function setupFocusControls() {
+  const opt = (v, t) => h('option', { value: v, text: t });
+  $('f-category').replaceChildren(opt('', 'All categories'), ...CATEGORIES.map(c => opt(c, c)));
+  $('f-subgroup').replaceChildren(opt('', 'All groups'), ...WORKOUT_GROUPS.map(g => opt(g, g)));
+  $('f-period').replaceChildren(opt('', 'Any reset'), ...Object.entries(PERIODS).map(([k, p]) => opt(k, p.label)));
+  const bind = (id, key) => $(id).addEventListener('change', () => {
+    ui.focus[key] = $(id).value;
+    if (key === 'category' && ui.focus.category !== 'Workouts') ui.focus.subgroup = '';
+    render();
+  });
+  bind('f-filter', 'filter'); bind('f-category', 'category'); bind('f-subgroup', 'subgroup'); bind('f-period', 'period'); bind('f-sort', 'sort');
+  for (const v of ['focus', 'board', 'review']) {
+    $('tab-' + v).addEventListener('click', () => { ui.view = v; ui.moved = null; ui.moreFor = null; ui.exactFor = null; ui.notice = ''; ui.reviewWeek = null; render(); });
+  }
+  const shiftWeek = n => {
+    const thisWeek = weekStartOf(localDate(now(), state.zone));
+    const next = addDays(ui.reviewWeek || thisWeek, 7 * n);
+    ui.reviewWeek = next >= thisWeek ? null : next;
+    render();
+  };
+  $('week-prev').addEventListener('click', () => shiftWeek(-1));
+  $('week-next').addEventListener('click', () => shiftWeek(1));
+}
+
+// ---------- offline + start ----------
+async function registerWorker() {
+  if (!('serviceWorker' in navigator)) { $('offline').textContent = '· Offline not supported here'; return; }
+  try {
+    const hadController = !!navigator.serviceWorker.controller;
+    await navigator.serviceWorker.register('sw.js', { scope: './' });
+    await navigator.serviceWorker.ready;
+    const ok = async () => {
+      // Only this channel's own caches count (a preview copy never reads the real app's).
+      let cached = false;
+      for (const k of (await caches.keys()).filter(k => k.startsWith(CACHE_PREFIX))) if (await (await caches.open(k)).match('./index.html', { ignoreSearch: true })) cached = true;
+      $('offline').textContent = navigator.serviceWorker.controller && cached ? '· Works offline ✓' : '· Getting ready for offline…';
+      $('offline').dataset.ready = String(!!(navigator.serviceWorker.controller && cached));
+    };
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      // A newer version took over: reload once so the new files run (nothing open is lost;
+      // every log is already saved).
+      if (hadController && !document.querySelector('dialog[open]') && !ui.exactFor) location.reload();
+      else { if (hadController) ui.reloadWanted = true; ok(); } // retried when the dialog closes (review F1)
+    });
+    await ok();
+  } catch (e) {
+    $('offline').textContent = '· Offline setup failed';
+  }
+}
+
+async function main() {
+  $('version').textContent = 'Version ' + APP_VERSION;
+  document.title = APP_TITLE + (IS_PREVIEW ? ' (preview)' : '');
+  $('channel-mark').hidden = !IS_PREVIEW;
+  $('sample-box').hidden = !IS_PREVIEW;
+  document.documentElement.dataset.channel = CHANNEL;
+  try {
+    store = await openStore();
+  } catch (e) {
+    $('boot').textContent = 'This browser could not open storage on this device, so logs cannot be saved here.';
+    return;
+  }
+  $('add-row').addEventListener('click', openPicker);
+  $('todo-add').addEventListener('submit', addTodo);
+  $('tab-settings').addEventListener('click', openSettings);
+  $('f-toggle').addEventListener('click', () => { ui.filtersOpen = !ui.filtersOpen; render(); });
+  $('load-sample').addEventListener('click', loadSample);
+  $('load-sample-2').addEventListener('click', async () => { $('settings').close(); await loadSample(); });
+  if (darkQuery && darkQuery.addEventListener) darkQuery.addEventListener('change', () => render());
+  $('todo-moved-undo').addEventListener('click', undoTomorrow);
+  $('packs-add').addEventListener('click', addPackNow);
+  $('packs-back').addEventListener('click', () => { packView = null; renderPacks(); });
+  $('packs-cancel').addEventListener('click', () => { packView = null; $('packs').close(); });
+  $('coming-toggle').addEventListener('click', () => toggleCategory(COMING_LABEL));
+  $('incoming-add').addEventListener('click', addIncoming);
+  $('incoming-cancel').addEventListener('click', () => { incomingTask = null; $('incoming').close(); ui.notice = 'Not added.'; render(); });
+  window.addEventListener('hashchange', () => checkIncoming(location.hash, true));
+  for (const d of document.querySelectorAll('dialog')) d.addEventListener('close', () => setTimeout(askWaiting, 0));
+  $('undo').addEventListener('click', undoLast);
+  $('editor-form').addEventListener('submit', saveEditor);
+  $('editor-cancel').addEventListener('click', () => $('editor').close());
+  $('picker-cancel').addEventListener('click', () => $('picker').close());
+  $('history-close').addEventListener('click', () => $('history').close());
+  $('archived-toggle').addEventListener('click', () => { ui.archivedOpen = !ui.archivedOpen; render(); });
+  setupFocusControls();
+  $('open-settings').addEventListener('click', openSettings);
+  $('settings-close').addEventListener('click', () => $('settings').close());
+  $('set-sound').addEventListener('change', saveSettings);
+  $('set-buzz').addEventListener('change', saveSettings);
+  $('export').addEventListener('click', exportBackup);
+  $('share-backup').addEventListener('click', shareBackup);
+  $('import-file').addEventListener('change', chooseImport);
+  // Ask the browser to keep this board's storage even when space runs low (quiet if refused).
+  try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {}); } catch { /* ignore */ }
+  // Another tab changed the board, or time passed while hidden: refresh when this one comes back.
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) reload(); });
+  // A day or period ended while the board was open: refresh by itself.
+  setInterval(() => {
+    const busy = document.querySelector('dialog[open]') || ui.exactFor;
+    if (ui.reloadWanted && !busy) { location.reload(); return; }
+    if (now() >= ui.nextChange && !document.querySelector('dialog[open]')) reload();
+  }, 10000);
+  // Another tab opened a newer version of the board: reload so this one runs it too.
+  store.onVersionChange = () => {
+    ui.notice = 'A newer version is ready. Reloading…';
+    try { $('notice').hidden = false; $('notice').textContent = ui.notice; } catch { /* ignore */ }
+    setTimeout(() => location.reload(), 800);
+  };
+  $('set-zone').addEventListener('change', changeZone);
+  // M3.6 controls.
+  $('open-routines').addEventListener('click', openRoutines);
+  $('routines-close').addEventListener('click', () => $('routines').close());
+  $('routine-new').addEventListener('click', () => editRoutine(null));
+  $('routine-form').addEventListener('submit', saveRoutine);
+  $('routine-cancel').addEventListener('click', () => $('routine-edit').close());
+  $('routine-delete').addEventListener('click', deleteRoutine);
+  $('note-form').addEventListener('submit', saveNote);
+  $('note-cancel').addEventListener('click', () => $('note-dialog').close());
+  $('undo-note').addEventListener('click', () => { if (state.kv.undo) openNote(state.kv.undo.eventId); });
+  $('rest-skip').addEventListener('click', stopRest);
+  const saveLook = async () => {
+    const restOn = $('set-rest').checked;
+    const settings = { ...settingsOf(), theme: $('set-theme').value, look: $('set-look').value,
+      rest: { on: restOn, seconds: Number($('set-rest-sec').value) } };
+    if ((await guarded(null, () => store.setKv('settings', settings).then(() => true))) === undefined) return;
+    await reload();
+  };
+  for (const id of ['set-theme', 'set-look', 'set-rest', 'set-rest-sec']) $(id).addEventListener('change', saveLook);
+  // Home Screen shortcuts: ?view=review opens the review; ?quick=1 shows the quick-log strip.
+  const params = new URLSearchParams(location.search);
+  if (params.get('view') === 'review') ui.view = 'review';
+  await reload();
+  if (params.get('quick') === '1') {
+    const q = $('quick');
+    if (!q.hidden) { q.classList.add('flash'); q.scrollIntoView({ block: 'start' }); setTimeout(() => q.classList.remove('flash'), 3000); }
+  }
+  // A task someone sent: ask before adding (never automatic).
+  checkIncoming(location.hash, true);
+  window.__bb = { store, reload, state: () => state, states: () => states, rewards: () => rewards, ui, version: APP_VERSION, channel: CHANNEL, db: DB_NAME };
+  document.documentElement.dataset.ready = 'true';
+  registerWorker();
+}
+
+main();
