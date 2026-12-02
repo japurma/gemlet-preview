@@ -388,3 +388,18 @@
 :root[data-look="cozy"] .badges { grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); }
 :root[data-look="cozy"] .badge { padding: 6px 4px; font-size: .82rem; }
 :root[data-look="cozy"] .badge-art { width: 56px; height: 56px; }
+
+/* First screen: all six choices fit on one phone screen. */
+.choices-hero { display: none; }
+.choice { min-height: 124px; padding: 8px 6px 10px; border-radius: 18px; }
+.choice img { width: 58px; height: 58px; }
+.choice strong { font-size: 1rem; }
+.choice small { font-size: .8rem; }
+.choice-grid { gap: 8px; }
+:root[data-look="cozy"] #setup { padding: 12px 12px 14px; }
+:root[data-look="cozy"] #setup-title { margin-bottom: 2px; }
+:root[data-look="cozy"] #setup-lead { margin: 0 0 8px; font-size: .92rem; }
+/* The jar card: its two lines of text sit close under the room. */
+:root[data-look="cozy"] #jar .jar-row { display: block; }
+:root[data-look="cozy"] #jar-text { margin: 4px 0 0; font-weight: 700; }
+:root[data-look="cozy"] #jar-total { margin: 2px 0 0; }

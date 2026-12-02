@@ -5,7 +5,7 @@ import { isValidZone, localDate, periodAt } from './calendar.js';
 import { validateRoutines, MAX_NOTE } from './extras.js';
 import { validateTodoFields } from './todos.js';
 import { CHANNEL } from './channel.js';
-import { APP_TITLE } from './words.js';
+import { APP_TITLE, gw } from './words.js';
 
 export const BACKUP_APP = 'bead-board';
 export const BACKUP_FORMAT = 1;
@@ -85,10 +85,10 @@ export function readBackup(text, channel = CHANNEL) {
   const problems = [];
   const fail = msg => ({ ok: false, problems: [msg], data: null, summary: null });
   if (typeof text !== 'string' || !text.trim()) return fail('The file is empty.');
-  if (text.length > MAX_BACKUP_BYTES) return fail('The file is too large to be a Bead Board backup.');
+  if (text.length > MAX_BACKUP_BYTES) return fail(gw('The file is too large to be a Bead Board backup.'));
   let raw;
-  try { raw = JSON.parse(text); } catch { return fail('This file is not a Bead Board backup (it is not readable as a backup file).'); }
-  if (!raw || typeof raw !== 'object' || raw.app !== BACKUP_APP) return fail('This file is not a Bead Board backup.');
+  try { raw = JSON.parse(text); } catch { return fail(gw('This file is not a Bead Board backup (it is not readable as a backup file).')); }
+  if (!raw || typeof raw !== 'object' || raw.app !== BACKUP_APP) return fail(gw('This file is not a Bead Board backup.'));
   if (raw.format !== BACKUP_FORMAT) return fail(`This backup was made by a newer or unknown version (format ${raw.format}). Update the app and try again.`);
   // A file from the preview copy (made-up sample data) must never replace a real board, and the
   // preview copy keeps to its own files: each side refuses the other's.

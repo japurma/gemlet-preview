@@ -1,5 +1,6 @@
 // Bead Board M2: pure logic (no DOM, no storage). Shared by the app, the store and the unit tests.
 import { periodAt, localDate, addDays, daysLeftIn, startOfDate, dateLabel, windowDates, isDateKey, isClockTime, zonedTime } from './calendar.js';
+import { gw } from './words.js';
 
 export const UNITS = {
   'reps': { label: 'reps', one: 'rep', many: 'reps' },
@@ -71,7 +72,7 @@ export function validateItems(rule) {
     else if (names.has(name.toLowerCase())) problems.push(`“${name}” is listed twice.`);
     names.add(name.toLowerCase());
   }
-  if (rule.beads !== items.length || rule.perBead !== 1 || rule.unit !== 'times' || rule.counting !== 'any') problems.push('A checklist counts one bead per item.');
+  if (rule.beads !== items.length || rule.perBead !== 1 || rule.unit !== 'times' || rule.counting !== 'any') problems.push(gw('A checklist counts one bead per item.'));
   return [...new Set(problems)];
 }
 
@@ -101,20 +102,20 @@ export function itemStates(rule, logs) {
 export function validateRule(rule) {
   const problems = [];
   if (!rule || typeof rule !== 'object') return ['Missing rule'];
-  if (!isPosInt(rule.beads) || rule.beads > MAX_BEADS) problems.push(`Beads must be a whole number from 1 to ${MAX_BEADS}.`);
+  if (!isPosInt(rule.beads) || rule.beads > MAX_BEADS) problems.push(gw`Beads must be a whole number from 1 to ${MAX_BEADS}.`);
   if (!PERIODS[rule.period]) problems.push('Choose how often it repeats.');
   if (!COUNTING[rule.counting]) problems.push('Choose how it counts.');
   if (rule.items !== undefined) problems.push(...validateItems(rule));
   if (rule.counting === 'distinct-day') {
-    if (rule.unit !== 'days' || rule.perBead !== 1) problems.push('A separate-days row counts one day per bead.');
+    if (rule.unit !== 'days' || rule.perBead !== 1) problems.push(gw('A separate-days row counts one day per bead.'));
     const max = MAX_DAYS[rule.period];
     if (max && isPosInt(rule.beads) && rule.beads > max) {
       problems.push(rule.period === 'day'
-        ? 'A daily row can count only 1 separate day. Use 1 bead, or choose “Any time”.'
-        : `A ${PERIODS[rule.period].word} has at most ${max} separate days. Use ${max} beads or fewer.`);
+        ? gw('A daily row can count only 1 separate day. Use 1 bead, or choose “Any time”.')
+        : gw`A ${PERIODS[rule.period].word} has at most ${max} separate days. Use ${max} beads or fewer.`);
     }
   } else {
-    if (!isPosInt(rule.perBead) || rule.perBead > MAX_PER_BEAD) problems.push(`Amount per bead must be a whole number from 1 to ${MAX_PER_BEAD}.`);
+    if (!isPosInt(rule.perBead) || rule.perBead > MAX_PER_BEAD) problems.push(gw`Amount per bead must be a whole number from 1 to ${MAX_PER_BEAD}.`);
     if (!AMOUNT_UNITS.includes(rule.unit)) problems.push('Choose a unit.');
   }
   return problems;
@@ -398,7 +399,7 @@ export function boardOrder(rows) {
 export const FOCUS_FILTERS = {
   ready: 'Ready now', unfinished: 'All unfinished', today: 'Counted today', reached: 'Goal reached',
 };
-export const FOCUS_SORTS = { board: 'Board order', reset: 'Soonest reset', beads: 'Fewest beads left' };
+export const FOCUS_SORTS = { board: 'Board order', reset: 'Soonest reset', beads: gw('Fewest beads left') };
 
 /**
  * Focus list: states filtered and sorted. opts = {filter, category, subgroup, period, sort}.
