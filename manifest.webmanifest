@@ -23,18 +23,6 @@
   ],
   "shortcuts": [
     {
-      "name": "Quick log",
-      "short_name": "Quick log",
-      "description": "Open with your most-used rows ready to log",
-      "url": "./?quick=1",
-      "icons": [
-        {
-          "src": "icons/icon-192.png",
-          "sizes": "192x192"
-        }
-      ]
-    },
-    {
       "name": "Weekly review",
       "short_name": "Review",
       "description": "Open this week's review",
