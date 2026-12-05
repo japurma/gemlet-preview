@@ -44,7 +44,7 @@ import { FIRST_PICTURE, SMALL_PICTURES } from './first-picture.js';
 import { PACES, planTakes, planDecision, planStatus, newPlan, defaultStep, validatePlan, PLAN_NEED, PLAN_OF } from './plan.js';
 import { coveSvg, jarBack, jarFront, smallJar, celebrationArt } from './tide.js';
 
-export const APP_VERSION = 'm4.29-2026-12-05.1';
+export const APP_VERSION = 'm4.30-2026-12-05.1';
 
 const $ = id => document.getElementById(id);
 let store;
@@ -284,6 +284,7 @@ function render() {
   $('notice').textContent = ui.notice;
   noticeToast();
   renderPackNudge(showSetup);
+  renderHomeBox(showSetup);
   if (!$('focus').hidden) renderFocus();
   else for (const id of ['focus-list', 'todo-list', 'coming-list', 'done-box']) $(id).replaceChildren(); // nothing stale (or doubled) while another tab shows
   if (!$('board-view').hidden) { renderBoard(); renderArchived(); } else { $('board').replaceChildren(); $('archived-list').replaceChildren(); }
@@ -3378,6 +3379,69 @@ function renderHello(show) {
   ].filter(Boolean));
 }
 
+// ---------- m4.30: keeping the board safe on iPhone (Audits data-safety D1 and D2) ----------
+/**
+ * D1: a board started in a Safari tab is not in the Home Screen app (iPhone keeps them apart), and
+ * Safari can delete a tab's data after 7 days without a visit. Display only: nothing is saved.
+ */
+function renderHomeBox(showSetup) {
+  const box = $('home-box');
+  const show = inSafariTab();
+  box.hidden = !show;
+  if (!show) { box.replaceChildren(); return; }
+  box.classList.toggle('home-strip', !showSetup);
+  if (showSetup) {
+    box.replaceChildren(
+      h('p', { class: 'hello-greet', id: 'home-first' }, h('strong', { text: 'Add Gemlet to your Home Screen first.' }), ' Your board is kept there, not in this Safari tab.'),
+      h('ol', { class: 'home-steps' },
+        h('li', { text: 'Tap the Share button (the square with an arrow) in Safari.' }),
+        h('li', { text: 'Tap Add to Home Screen (scroll down if you don’t see it), then Add.' }),
+        h('li', { text: 'Open Gemlet from the new icon on your Home Screen, and start there.' })));
+    return;
+  }
+  box.replaceChildren(
+    h('p', { class: 'hello-greet', id: 'home-strip' }, h('strong', { text: 'This board is in Safari.' }), ' Safari can delete it after a week without a visit. To keep it: back up, then restore the backup in the Home Screen app.'),
+    h('div', { class: 'row-actions' }, h('button', { class: 'btn btn-light', type: 'button', id: 'home-backup', text: 'Back up…', onclick: openSettings })));
+}
+
+/**
+ * D2: a gentle backup reminder once the board has been used on an earlier day and the last backup
+ * is missing or 7+ days old. "Later" is kept on this device only (localStorage, like the hello
+ * card), never in the board or its backups, and hides the card for 3 days.
+ */
+const BACKUP_LATER_KEY = DB_NAME + '-backup-later';
+const BACKUP_EVERY_DAYS = 7, BACKUP_LATER_DAYS = 3;
+function backupDue() {
+  if (CLASSIC || !state.kv.setupDone) return null;
+  const today = todayKey();
+  const dayStart = startOfDate(today, state.zone);
+  if (!state.events.some(e => e && e.at && Date.parse(e.at) < dayStart)) return null;
+  const last = state.kv.lastExport ? Date.parse(state.kv.lastExport) : NaN;
+  const ago = isFinite(last) ? Math.floor((now() - last) / 86400000) : null;
+  if (ago !== null && ago < BACKUP_EVERY_DAYS) return null;
+  let later = null;
+  try { later = localStorage.getItem(BACKUP_LATER_KEY); } catch { /* no storage: the card can show */ }
+  if (later && /^\d{4}-\d{2}-\d{2}$/.test(later) && addDays(later, BACKUP_LATER_DAYS) > today) return null;
+  return { ago };
+}
+function renderBackupNudge(showSetup) {
+  const box = $('backup-nudge');
+  const due = !showSetup && ui.view === 'focus' && !ui.hello && !inSafariTab() && backupDue();
+  box.hidden = !due;
+  if (!due) { box.replaceChildren(); return; }
+  const when = due.ago === null ? 'This board has no backup yet.' : `Your last backup was ${due.ago} days ago.`;
+  const share = shareFirst();
+  const save = async () => { if (share) await shareBackup(); else await exportBackup(); await reload(); };
+  box.replaceChildren(
+    h('p', { class: 'hello-title', text: 'Time for a backup' }),
+    h('p', { class: 'hello-greet', id: 'backup-when', text: `${when} A backup file is the only copy kept outside the app${onIos() ? '. Choose Save to Files.' : '.'}` }),
+    h('div', { class: 'row-actions' },
+      h('button', { class: 'btn', type: 'button', id: 'backup-now', text: share ? 'Share backup…' : 'Save a backup file', onclick: save }),
+      h('button', { class: 'btn btn-light', type: 'button', id: 'backup-later', text: 'Later', onclick: () => {
+        try { localStorage.setItem(BACKUP_LATER_KEY, todayKey()); } catch { /* private mode: shown again next open */ }
+        render(); } })));
+}
+
 function renderNav(showSetup) {
   if (CLASSIC) return;
   const tasks = ui.view === 'focus' && ui.pane === 'tasks';
@@ -3429,6 +3493,7 @@ function renderNav(showSetup) {
   // "Due" covers today and anything overdue.
   tp.textContent = due ? `${due} ${due === 1 ? 'task' : 'tasks'} due ›` : `${n} open ${n === 1 ? 'task' : 'tasks'} ›`;
   renderHello(!showSetup && today);
+  renderBackupNudge(showSetup);
 }
 
 /** A short card keeps its gems and buttons side by side only while both fit; otherwise the buttons go underneath (large text, narrow phones). */
@@ -5040,6 +5105,26 @@ function feedback(kind = 'drop') {
 const canBuzz = () => typeof navigator.vibrate === 'function';
 
 // ---------- settings, export and restore ----------
+/**
+ * m4.30 (Audits iPhone data-safety D1-D3). Only iPhone and iPad Safari define navigator.standalone:
+ * true when opened from the Home Screen icon, false in a Safari tab. Other browsers leave it out,
+ * so nothing here changes for them. Read each time (not at load) so a check can set it.
+ */
+const onIos = () => 'standalone' in navigator;
+const inSafariTab = () => !CLASSIC && navigator.standalone === false;
+const canShareFiles = () => { try { return !!(navigator.canShare && navigator.canShare({ files: [new File(['{}'], 'x.json', { type: 'application/json' })] })); } catch { return false; } };
+// D3: on iPhone the share sheet is the main way to back up (Save to Files), and the download is the fallback.
+const shareFirst = () => onIos() && canShareFiles();
+function setBackupButtons() {
+  const share = $('share-backup'), dl = $('export');
+  share.hidden = !canShareFiles();
+  const first = shareFirst();
+  share.className = first ? 'btn' : 'btn btn-light';
+  dl.className = first ? 'btn btn-light' : 'btn';
+  dl.textContent = first ? 'Download instead' : 'Save a backup file';
+  if (first) share.after(dl); else dl.after(share);
+}
+
 function openSettings() {
   const s = state.kv.settings || {};
   $('set-sound').checked = !!s.sound;
@@ -5061,7 +5146,7 @@ function openSettings() {
   $('import-result').replaceChildren();
   $('import-file').value = '';
   ui.pendingImport = null;
-  $('share-backup').hidden = !(navigator.canShare && navigator.canShare({ files: [new File(['{}'], 'x.json', { type: 'application/json' })] }));
+  setBackupButtons();
   renderPutBack();
   renderZoneSetting();
   renderBreak();
@@ -5232,6 +5317,14 @@ async function exportBackup() {
   document.body.append(a);
   a.click();
   setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 4000);
+  // m4.30 (D3): an iPhone can't tell the page whether a download was saved or cancelled, so there
+  // "Last backup" is noted only after Share backup… finishes. Elsewhere the file goes straight to
+  // Downloads, so it is noted as before. Same lastExport key, same value. An iPhone that can't share files
+  // (older iOS) has only the download, so there it is noted as before too (Reviewer m4.30 note).
+  if (shareFirst()) {
+    $('export-msg').textContent = hw`Backup ready: ${b.name} (${b.rows} rows, ${b.logs} logs). If you saved it, it’s in Files. To have it noted here as your last backup, use Share backup… and choose Save to Files.`;
+    return b;
+  }
   $('export-msg').textContent = hw`Backup ready: ${b.name} (${b.rows} rows, ${b.logs} logs). On iPhone, choose where to save it, such as Files.`;
   await store.setKv('lastExport', new Date(now()).toISOString());
   return b;
@@ -5343,6 +5436,7 @@ async function doClear() {
   render();
 }
 
+/** Shares the backup file; true only when the share sheet finished (a cancel records nothing). */
 async function shareBackup() {
   await reload();
   const b = backupBlob();
@@ -5350,8 +5444,10 @@ async function shareBackup() {
     await navigator.share({ files: [new File([b.blob], b.name, { type: 'application/json' })], title: gw('Bead Board backup') });
     $('export-msg').textContent = `Backup shared: ${b.name}.`;
     await store.setKv('lastExport', new Date(now()).toISOString());
+    return true;
   } catch (e) {
-    if (e && e.name !== 'AbortError') $('export-msg').textContent = 'Sharing didn’t work here. Use “Save a backup file” instead.';
+    if (e && e.name !== 'AbortError') $('export-msg').textContent = `Sharing didn’t work here. Use “${$('export').textContent}” instead.`;
+    return false;
   }
 }
 

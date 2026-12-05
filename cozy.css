@@ -842,3 +842,8 @@ label.check-row[for="goal-abroad"], .pack-unsure label.check-row { display: flex
 /* m4.28 (Reviewer m4.26 note): a field scrolled into view (or focused) stops above the pinned
    Back/Close/Add row instead of sliding under it. */
 :root[data-look="cozy"] dialog { scroll-padding-bottom: 170px; }
+
+/* m4.30 (Audits iPhone data-safety D1): the Add to Home Screen steps, and the Safari-tab strip. */
+.home-steps { margin: 0 0 8px; padding-left: 1.4em; }
+.home-steps li { margin: 0 0 4px; }
+.home-box.home-strip { padding-bottom: 8px; }
