@@ -194,7 +194,7 @@ const NEW_PACKS = [
   // m4.28 (fresh-eyes 8): four new habit packs. New adds only; every name is checked board-wide like the rest.
   // Medication: check-offs, not alarms or advice. A pack is one side only (m4.13), so the refill task is
   // linked the way Daily basics does it: adding a dose offers "Refill prescription" from Appointments.
-  { key: 'medication', side: 'habit', name: 'Medication', good: 'Anyone taking a medicine every day.', about: 'Check-offs to help you remember, not alarms. Reminders only, not medical advice: follow your prescription or the label.', items: [
+  { key: 'medication', side: 'habit', name: 'Medication', good: 'Anyone taking a medicine every day.', about: 'Check-offs to help you remember, not alarms. More than one dose a day? Use this instead of Daily basics’ simple check-off. Reminders only, not medical advice: follow your prescription or the label.', items: [
     row('Morning medicine', 'Habits', rule(1, 1, 'times'), { when: 'morning', line: 'Once a day, morning', nudge: { pack: 'appointments', item: 'Refill prescription', ask: 'Also keep track of refills?' } }),
     row('Evening medicine', 'Habits', rule(1, 1, 'times'), { when: 'evening', line: 'Once a day, evening', nudge: { pack: 'appointments', item: 'Refill prescription', ask: 'Also keep track of refills?' } }),
   ], goes: ['appointments'] },
@@ -282,7 +282,8 @@ const NEW_PACKS = [
   ] },
   // m4.28 (fresh-eyes 8): the yard. Gutters stay in the house pack. Season jobs carry a suggested date.
   { key: 'yard', side: 'task', name: 'Yard and garden', good: 'Anyone with a yard or garden to look after.', about: 'Common yard jobs. Untick anything you don’t need.', items: [
-    todo('Mow the lawn', 1, 'weeks', { askDate: true, show: 0, after: true, line: 'Every week in mowing season, from when you mow' }),
+    // m4.29 (Reviewer m4.28 note, PM): unticked all year, so nothing in Yard is ticked for you.
+    todo('Mow the lawn', 1, 'weeks', { askDate: true, show: 0, after: true, on: false, line: 'Every week in mowing season, from when you mow' }),
     todo('Weed the garden', 2, 'weeks', { askDate: true, show: 0, after: true, on: false }),
     todo('Rake leaves', 1, 'years', { askDate: true, show: 7, suggest: '10-15', until: '11-30', on: false, line: 'Every year, in the fall' }),
     todo('Turn on sprinklers', 1, 'years', { askDate: true, show: 7, suggest: '04-15', until: '05-31', on: false, line: 'Every year, in spring' }),
