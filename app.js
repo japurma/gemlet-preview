@@ -44,7 +44,7 @@ import { FIRST_PICTURE, SMALL_PICTURES } from './first-picture.js';
 import { PACES, planTakes, planDecision, planStatus, newPlan, defaultStep, validatePlan, PLAN_NEED, PLAN_OF } from './plan.js';
 import { coveSvg, jarBack, jarFront, smallJar, celebrationArt } from './tide.js';
 
-export const APP_VERSION = 'm4.35-2026-12-05.1';
+export const APP_VERSION = 'm4.36-2026-12-06.1';
 
 const $ = id => document.getElementById(id);
 let store;
@@ -3926,7 +3926,9 @@ function renderThree() {
   box.classList.toggle('three-slim', top && isTide());
   const list = $('focus-list');
   if (top && box.nextElementSibling !== list) list.before(box);
-  else if (!top && box.previousElementSibling !== $('done-today')) $('done-today').after(box);
+  // m4.36 (Reviewer, m4.35 gate): at the end it goes after the Routines button, which shows above it (CSS order
+  // 10 vs 11), so the page order matches the screen. Only the earlier screens (old-wording test mode) reach here.
+  else if (!top && box.previousElementSibling !== $('routines-bar')) $('routines-bar').after(box);
   box.dataset.place = top ? 'top' : 'end';
   box.replaceChildren(
     h('h2', { text: 'Today’s three' }),
@@ -6392,6 +6394,9 @@ async function registerWorker() {
 async function main() {
   $('version').textContent = 'Version ' + APP_VERSION;
   document.title = APP_TITLE + (IS_PREVIEW ? ' (preview)' : '');
+  // m4.36 (health wording review): one plain "not medical advice" line, in Settings → About.
+  $('about-health').textContent = `${APP_TITLE} helps you keep track. It isn’t medical advice: for anything about your health, check with a doctor.`;
+  $('about-box').hidden = CLASSIC;
   $('channel-mark').hidden = !IS_PREVIEW;
   $('sample-box').hidden = !IS_PREVIEW;
   document.documentElement.dataset.channel = CHANNEL;
